@@ -19,10 +19,17 @@ from chainlit_ui.graph_stream import stream_langgraph
 class _Graph:
     """Yields the given states, then raises ``error`` if one is given."""
 
-    def __init__(self, states, error: Exception | None = None, gate: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        states,
+        error: Exception | None = None,
+        gate: threading.Event | None = None,
+        at_gate: threading.Event | None = None,
+    ) -> None:
         self.states = states
         self.error = error
         self.gate = gate
+        self.at_gate = at_gate
         self.produced = 0
         self.seen_identity: list[object] = []
         self.finished = threading.Event()
@@ -35,6 +42,8 @@ class _Graph:
                 self.produced += 1
                 yield state
                 if self.gate is not None:
+                    if self.at_gate is not None:
+                        self.at_gate.set()
                     self.gate.wait(timeout=5)
             if self.error is not None:
                 raise self.error
@@ -87,7 +96,8 @@ def test_stopping_the_reader_stops_the_graph_after_its_current_step():
     It used to keep calling the model for as long as the whole plan took.
     """
     gate = threading.Event()
-    graph = _Graph(list(range(100)), gate=gate)
+    at_gate = threading.Event()
+    graph = _Graph(list(range(100)), gate=gate, at_gate=at_gate)
 
     async def main():
         first = asyncio.Event()
@@ -98,6 +108,10 @@ def test_stopping_the_reader_stops_the_graph_after_its_current_step():
 
         task = asyncio.create_task(read())
         await first.wait()
+        # Wait until the worker thread is past the first state's stop check
+        # and parked inside the next node, so cancellation deterministically
+        # arrives mid-step instead of racing the first iteration's break.
+        assert await asyncio.to_thread(at_gate.wait, 5)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
