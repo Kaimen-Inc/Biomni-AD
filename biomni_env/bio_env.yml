@@ -28,12 +28,12 @@ dependencies:
     - lifelines
     - scikit-image
     - googlesearch-python
-    - PyPDF2
+    - pypdf>=5.0,<6
+    - pypdfium2>=4.30,<5
     - gget
     - faiss-cpu
     - cellxgene-census
     - scikit-bio
-    - pymed
     - arxiv
     - scholarly
     - umap-learn
@@ -42,7 +42,8 @@ dependencies:
     - scvi-tools
     - harmony-pytorch
     - pyliftover
-    - pytdc==0.4.0
+    # Install pytdc==0.4.0 separately with --no-deps so its deprecated rdkit-pypi
+    # requirement does not overwrite rdkit in site-packages/rdkit/.
     - pysam
     - pyfaidx
     - pyranges

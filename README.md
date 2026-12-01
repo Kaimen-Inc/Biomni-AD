@@ -83,7 +83,7 @@ pip install -e ".[anthropic]"     # add Claude (Anthropic) provider
 pip install -e ".[all]"           # all provider + UI extras
 ```
 
-Available extras: `anthropic`, `bedrock`, `ollama`, `gradio`, `chainlit`, `all`.
+Available extras: `anthropic`, `bedrock`, `gemini`, `ollama`, `pdf`, `gradio`, `chainlit`, `all`.
 
 Or install the latest stable upstream release from PyPI (Biomni without the AD specialisation):
 

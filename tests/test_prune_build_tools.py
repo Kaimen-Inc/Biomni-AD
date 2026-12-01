@@ -200,3 +200,109 @@ def test_script_is_executable_and_shellcheck_clean() -> None:
     if shutil.which("shellcheck"):
         sc = subprocess.run(["shellcheck", "-S", "warning", str(SCRIPT)], capture_output=True, text=True)
         assert sc.returncode == 0, sc.stdout
+
+
+def _site_packages(env_root: Path) -> Path:
+    """Return the site-packages directory of a synthetic venv created by ``_make_env``."""
+    candidates = sorted(env_root.glob("lib/python*/site-packages"))
+    assert candidates, f"no site-packages under {env_root}"
+    return candidates[0]
+
+
+def _write_fake_healthy_rdkit(site_packages: Path) -> None:
+    """Install a minimal fake ``rdkit`` package that passes the deep smoke check."""
+    pkg = site_packages / "rdkit"
+    chem = pkg / "Chem"
+    std = chem / "MolStandardize"
+    std.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("__version__ = '2025.03.5'\n")
+    (chem / "__init__.py").write_text(
+        "class _Mol:\n    pass\ndef MolFromSmiles(s):\n    return _Mol() if s else None\n"
+    )
+    (chem / "Descriptors.py").write_text("def MolWt(mol):\n    return 180.16\n")
+    (chem / "Crippen.py").write_text("def MolMR(mol):\n    return 44.7\n")
+    (chem / "Lipinski.py").write_text("def NumHDonors(mol):\n    return 1\n")
+    (std / "__init__.py").write_text("")
+    (std / "rdMolStandardize.py").write_text("class Uncharger:\n    def uncharge(self, mol):\n        return mol\n")
+
+
+def test_deep_rdkit_check_fails_when_c_extension_is_broken(tmp_path: Path) -> None:
+    """A pure-Python top-level ``import rdkit`` must not mask a broken ``rdkit.Chem``."""
+    root = _make_env(tmp_path / "env")
+    sp = _site_packages(root)
+    pkg = sp / "rdkit"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("__version__ = '2025.03.5'\n")
+    (pkg / "Chem.py").write_text("raise ImportError('numpy.core.multiarray failed to import')\n")
+
+    result = _run(root)
+
+    assert result.returncode != 0
+    assert "rdkit (deep C++ check)" in result.stderr
+
+
+def test_deep_rdkit_check_fails_when_rdkit_pypi_is_coinstalled(tmp_path: Path) -> None:
+    """Co-installing deprecated ``rdkit-pypi`` with ``rdkit`` must fail the build."""
+    root = _make_env(tmp_path / "env")
+    sp = _site_packages(root)
+    _write_fake_healthy_rdkit(sp)
+    dist = sp / "rdkit_pypi-2022.9.5.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: rdkit-pypi\nVersion: 2022.9.5\n")
+
+    result = _run(root)
+
+    assert result.returncode != 0
+    assert "rdkit-pypi is co-installed" in result.stderr
+
+
+def test_deep_rdkit_check_passes_when_rdkit_is_clean(tmp_path: Path) -> None:
+    """A working ``rdkit`` without ``rdkit-pypi`` passes the build verification."""
+    root = _make_env(tmp_path / "env")
+    sp = _site_packages(root)
+    _write_fake_healthy_rdkit(sp)
+
+    result = _run(root)
+
+    assert result.returncode == 0, result.stderr
+    imported = int(result.stdout.split("imported ")[1].split(",")[0])
+    assert imported >= 1, result.stdout
+
+
+@pytest.mark.parametrize(
+    ("pkg_name", "module_source", "expected_error"),
+    [
+        (
+            "pypdfium2",
+            "class PdfDocument:\n    @staticmethod\n    def new():\n        raise OSError('missing libpdfium.so')\n",
+            "pypdfium2 (deep check)",
+        ),
+        (
+            "langchain_aws",
+            "# missing ChatBedrock symbol\n",
+            "langchain_aws (deep check)",
+        ),
+        (
+            "langchain_google_genai",
+            "# missing ChatGoogleGenerativeAI symbol\n",
+            "langchain_google_genai (deep check)",
+        ),
+        (
+            "tdc",
+            "# missing Oracle symbol\n",
+            "tdc (deep check)",
+        ),
+    ],
+)
+def test_deep_checks_fail_when_optional_stack_is_broken(
+    tmp_path: Path, pkg_name: str, module_source: str, expected_error: str
+) -> None:
+    """Deep checks for --no-deps and native PDF packages fail the build when broken."""
+    root = _make_env(tmp_path / "env")
+    sp = _site_packages(root)
+    (sp / f"{pkg_name}.py").write_text(module_source)
+
+    result = _run(root)
+
+    assert result.returncode != 0
+    assert expected_error in result.stderr

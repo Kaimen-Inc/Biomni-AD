@@ -13,9 +13,18 @@ import time
 from typing import Any
 
 import pandas as pd
-import PyPDF2
 import requests
 from tqdm import tqdm
+
+try:
+    import pypdf as _pdf_lib
+except ImportError as _exc:
+    try:
+        import PyPDF2 as _pdf_lib  # type: ignore[no-redef]
+    except ImportError as _fallback_exc:
+        raise ImportError(
+            "pypdf is required for PDF text extraction. Install with: pip install pypdf"
+        ) from _fallback_exc
 
 # Add the parent directory to the path so we can import the bioagentos package
 sys.path.append("../../")
@@ -167,11 +176,10 @@ def extract_text_from_pdf(pdf_file) -> str:
 
     """
     try:
-        pdf_reader = PyPDF2.PdfReader(pdf_file)
+        pdf_reader = _pdf_lib.PdfReader(pdf_file)
         text = ""
-        for page_num in range(len(pdf_reader.pages)):
-            page = pdf_reader.pages[page_num]
-            text += page.extract_text() + "\n\n"
+        for page in pdf_reader.pages:
+            text += (page.extract_text() or "") + "\n\n"
         return text
     except Exception as e:
         print(f"Error extracting text from PDF: {e}")

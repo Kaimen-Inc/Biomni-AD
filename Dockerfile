@@ -60,7 +60,20 @@ RUN --mount=type=cache,target=/opt/conda/pkgs,sharing=locked \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     micromamba create -y -n biomni_e1 -f /tmp/biomni_env.yml && \
     micromamba run -n biomni_e1 pip install --upgrade pip && \
-    micromamba run -n biomni_e1 pip install "chainlit==2.11.1" "aiosqlite>=0.20,<1" "asyncpg>=0.30,<1" --index-url https://pypi.org/simple/
+    micromamba run -n biomni_e1 pip install "chainlit==2.11.1" "aiosqlite>=0.20,<1" "asyncpg>=0.30,<1" --index-url https://pypi.org/simple/ && \
+    # Packages whose upstream metadata carries stale upper bounds or deprecated
+    # sibling names are installed with --no-deps only when their real runtime
+    # dependencies are already present in the environment:
+    # - pytdc==0.4.0 declares deprecated rdkit-pypi, which overwrites
+    #   site-packages/rdkit/ with NumPy-1.x C++ extensions on top of rdkit==2025.3.5.
+    # - langchain-aws==0.2.30 caps numpy<2 on Python 3.11 even though
+    #   ChatBedrock / ChatBedrockConverse do not use NumPy 1.x APIs.
+    if micromamba run -n biomni_e1 python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('rdkit') else 1)"; then \
+      micromamba run -n biomni_e1 pip install --no-deps "pytdc==0.4.0" --index-url https://pypi.org/simple/; \
+    fi && \
+    if micromamba run -n biomni_e1 python -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in ('boto3', 'langchain_core', 'pydantic')) else 1)"; then \
+      micromamba run -n biomni_e1 pip install --no-deps "langchain-aws==0.2.30" --index-url https://pypi.org/simple/; \
+    fi
 
 # Editable install of the biomni package. Stage 2 copies the same source
 # tree to the same /app path so the .pth pointer resolves at runtime.

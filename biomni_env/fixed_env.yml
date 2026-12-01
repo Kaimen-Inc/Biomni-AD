@@ -323,7 +323,6 @@ dependencies:
       - decoupler==2.1.1
       - defusedxml==0.7.1
       - fastparquet
-      - PyPDF2
       - demes==0.2.3
       - depinfo==2.2.0
       - deprecated==1.2.18
@@ -582,12 +581,12 @@ dependencies:
       - pyliftover==0.4.1
       - pymassspec==2.6.0.post1
       - pymc3==3.11.4
-      - pymed==0.8.9
       - pymzml==2.5.11
       - pynndescent==0.5.13
       - pyogrio==0.11.1
       - pyomo==6.9.2
-      - pypdf2==3.0.1
+      - pypdf==5.9.0
+      - pypdfium2==4.30.0
       - pyperclip==1.9.0
       - pyproj==3.7.1
       - pyranges==0.1.4
@@ -597,7 +596,8 @@ dependencies:
       - pyscenic==0.12.1
       - pysimdjson==6.0.2
       # - pystan==3.10.0
-      - pytdc==0.4.0
+      # pytdc==0.4.0 is installed with --no-deps in Dockerfile so its stale
+      # rdkit-pypi requirement never overwrites rdkit==2025.3.5 in site-packages/rdkit/.
       - pytest==8.4.1
       - python-dotenv==1.1.1
       - python-json-logger==3.3.0
@@ -609,7 +609,6 @@ dependencies:
       - pyzmq==27.0.1
       - rapidfuzz==3.13.0
       - rdkit==2025.3.5
-      - rdkit-pypi==2022.9.5
       - regex==2025.7.34
       - reportlab==4.4.3
       - requests-toolbelt==1.0.0

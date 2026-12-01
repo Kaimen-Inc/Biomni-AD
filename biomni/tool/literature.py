@@ -8,7 +8,6 @@ from collections.abc import Callable
 from io import BytesIO
 from urllib.parse import urljoin
 
-import PyPDF2
 import requests
 from bs4 import BeautifulSoup
 from googlesearch import search
@@ -673,13 +672,21 @@ def extract_pdf_content(url: str) -> str:
 
         pdf_file = BytesIO(response.content)
 
-        # Try with PyPDF2 first
+        # Prefer pypdf (BSD-3-Clause); fall back to legacy PyPDF2 if a caller
+        # environment has not migrated yet.
         try:
-            text = ""
-            pdf_reader = PyPDF2.PdfReader(pdf_file)
-            for page_num in range(len(pdf_reader.pages)):
-                page = pdf_reader.pages[page_num]
-                text += page.extract_text() + "\n\n"
+            import pypdf as _pdf_lib
+        except ImportError:
+            try:
+                import PyPDF2 as _pdf_lib  # type: ignore[no-redef]
+            except ImportError as exc:
+                raise ImportError("pypdf is required for PDF text extraction. Install with: pip install pypdf") from exc
+
+        text = ""
+        try:
+            pdf_reader = _pdf_lib.PdfReader(pdf_file)
+            for page in pdf_reader.pages:
+                text += (page.extract_text() or "") + "\n\n"
         except Exception as e:
             print(f"Error extracting text from PDF: {str(e)}")
 
