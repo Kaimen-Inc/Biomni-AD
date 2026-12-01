@@ -27,7 +27,6 @@ dependencies:
     - cryosparc-tools
     - lifelines
     - scikit-image
-    - googlesearch-python
     - pypdf>=5.0,<6
     - pypdfium2>=4.30,<5
     - gget
@@ -35,7 +34,6 @@ dependencies:
     - cellxgene-census
     - scikit-bio
     - arxiv
-    - scholarly
     - umap-learn
     - scrublet
     - scvelo

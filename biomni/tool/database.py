@@ -1,9 +1,13 @@
+import html
 import json
 import math
 import os
 import pickle
+import re
+import threading
 import time
 import urllib.parse
+import warnings
 from typing import Any
 
 import requests
@@ -228,23 +232,29 @@ def _query_rest_api(
 
     # Try to get more detailed error info from response
     err_response = getattr(last_exc, "response", None) if last_exc is not None else None
+    err_status_code: int | None = getattr(err_response, "status_code", None) if err_response is not None else None
     if err_response is not None:
         try:
             error_json = err_response.json()
             if isinstance(error_json, dict):
                 if "messages" in error_json:
-                    error_msg = "; ".join(error_json["messages"])
+                    raw_messages = error_json["messages"]
+                    if isinstance(raw_messages, list):
+                        error_msg = "; ".join(str(m) for m in raw_messages)
+                    else:
+                        error_msg = str(raw_messages)
                 elif "message" in error_json:
-                    error_msg = error_json["message"]
+                    error_msg = str(error_json["message"])
                 elif "error" in error_json:
-                    error_msg = error_json["error"]
+                    error_msg = str(error_json["error"])
                 elif "detail" in error_json:
-                    error_msg = error_json["detail"]
+                    error_msg = str(error_json["detail"])
         except Exception:
             response_text = err_response.text
 
     return {
         "success": False,
+        "status_code": err_status_code,
         "error": f"API error: {error_msg}",
         "query_info": {
             "endpoint": endpoint,
@@ -1106,93 +1116,507 @@ def query_pdb_identifiers(identifiers, return_type="entry", download=False, attr
         return {"error": f"Error retrieving PDB details: {str(e)}"}
 
 
-def query_kegg(prompt, endpoint=None, verbose=True):
-    """Take a natural language prompt and convert it to a structured KEGG API query.
+_PATHWAY_SOURCES = ("reactome", "wikipathways", "quickgo")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_REACTOME_ID_RE = re.compile(r"^R-[A-Z]{3}-\d+$", re.IGNORECASE)
+_WIKIPATHWAYS_ID_RE = re.compile(r"^WP\d+$", re.IGNORECASE)
+_GO_ID_RE = re.compile(r"^GO:\d{7}$", re.IGNORECASE)
+
+_WIKIPATHWAYS_INDEX_URL = "https://www.wikipathways.org/json/findPathwaysByText.json"
+_WIKIPATHWAYS_CACHE_TTL_S = 3600.0
+_wikipathways_lock = threading.Lock()
+_wikipathways_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+
+def _strip_html(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    return " ".join(html.unescape(_HTML_TAG_RE.sub("", text)).split())
+
+
+def _normalize_pathway_sources(sources: list[str] | tuple[str, ...] | str | None) -> tuple[list[str], list[str]]:
+    if sources is None:
+        return list(_PATHWAY_SOURCES), []
+    raw: list[str] = []
+    invalid: list[str] = []
+    if isinstance(sources, str):
+        raw = [part.strip().lower() for part in sources.split(",") if part.strip()]
+    elif isinstance(sources, list | tuple | set):
+        for part in sources:
+            if not isinstance(part, str):
+                invalid.append(repr(part))
+            elif part.strip():
+                raw.append(part.strip().lower())
+    else:
+        return [], [repr(sources)]
+    valid: list[str] = []
+    for item in raw:
+        normalized = "wikipathways" if item in {"wp", "wikipathway"} else item
+        normalized = "quickgo" if normalized in {"go", "gene_ontology"} else normalized
+        if normalized in _PATHWAY_SOURCES:
+            if normalized not in valid:
+                valid.append(normalized)
+        else:
+            invalid.append(item)
+    return valid, invalid
+
+
+def _query_reactome_pathways(
+    query: str,
+    species: str,
+    limit: int,
+    include_genes: bool,
+) -> tuple[list[dict[str, Any]], str | None]:
+    base_url = "https://reactome.org/ContentService"
+    headers = {"Accept": "application/json"}
+    items: list[dict[str, Any]] = []
+
+    if _REACTOME_ID_RE.fullmatch(query):
+        stid = query.upper()
+        resp = _query_rest_api(
+            endpoint=f"{base_url}/data/query/{stid}",
+            method="GET",
+            headers=headers,
+            description=f"Reactome pathway lookup for {stid}",
+        )
+        if not resp.get("success"):
+            if resp.get("status_code") == 404:
+                return [], None
+            return [], resp.get("error", "Reactome lookup failed")
+        data = resp.get("result")
+        if isinstance(data, dict) and (data.get("stId") or data.get("displayName") or data.get("name")):
+            rec_id = str(data.get("stId") or stid)
+            raw_name = data.get("displayName") or data.get("name") or rec_id
+            if isinstance(raw_name, list):
+                raw_name = next((str(n) for n in raw_name if isinstance(n, str) and n.strip()), rec_id)
+            summations = data.get("summation") or []
+            desc = ""
+            if isinstance(summations, list) and summations and isinstance(summations[0], dict):
+                desc = _strip_html(summations[0].get("text", ""))
+            items.append(
+                {
+                    "source": "reactome",
+                    "id": rec_id,
+                    "name": _strip_html(str(raw_name)),
+                    "species": str(data.get("speciesName") or species),
+                    "description": desc,
+                    "url": f"https://reactome.org/content/detail/{rec_id}",
+                    "license": "CC0",
+                }
+            )
+    else:
+        params: dict[str, Any] = {"query": query, "types": "Pathway", "cluster": "true"}
+        if species:
+            params["species"] = species
+        resp = _query_rest_api(
+            endpoint=f"{base_url}/search/query",
+            method="GET",
+            params=params,
+            headers=headers,
+            description=f"Reactome pathway search for '{query}'",
+        )
+        if not resp.get("success"):
+            # Reactome returns HTTP 404 (often with JSON {"messages": [...]}) when zero entries match.
+            if resp.get("status_code") == 404:
+                return [], None
+            return [], resp.get("error", "Reactome search failed")
+        data = resp.get("result")
+        groups = data.get("results", []) if isinstance(data, dict) else []
+        if not isinstance(groups, list):
+            groups = []
+        seen_ids: set[str] = set()
+        for group in groups:
+            entries = group.get("entries", []) if isinstance(group, dict) else []
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                rec_id = str(entry.get("stId") or entry.get("dbId") or "").strip()
+                if not rec_id or rec_id in seen_ids:
+                    continue
+                seen_ids.add(rec_id)
+                sp_list = entry.get("species") or []
+                sp_name = sp_list[0] if isinstance(sp_list, list) and sp_list else species
+                items.append(
+                    {
+                        "source": "reactome",
+                        "id": rec_id,
+                        "name": _strip_html(entry.get("name", "")),
+                        "species": str(sp_name),
+                        "description": _strip_html(entry.get("summation", "")),
+                        "url": f"https://reactome.org/content/detail/{rec_id}",
+                        "license": "CC0",
+                    }
+                )
+                if len(items) >= limit:
+                    break
+            if len(items) >= limit:
+                break
+
+    if include_genes and items:
+        for item in items[:3]:
+            stid = item["id"]
+            gene_resp = _query_rest_api(
+                endpoint=f"{base_url}/data/participants/{stid}/referenceEntities",
+                method="GET",
+                headers=headers,
+                description=f"Reactome reference entities for {stid}",
+            )
+            if gene_resp.get("success") and isinstance(gene_resp.get("result"), list):
+                genes: list[str] = []
+                seen_g: set[str] = set()
+                for entity in gene_resp["result"]:
+                    if not isinstance(entity, dict):
+                        continue
+                    gene_names = entity.get("geneName")
+                    candidates = gene_names if isinstance(gene_names, list) else ([gene_names] if gene_names else [])
+                    for g in candidates:
+                        sym = str(g).strip()
+                        if sym and sym not in seen_g:
+                            seen_g.add(sym)
+                            genes.append(sym)
+                item["genes"] = genes
+
+    return items, None
+
+
+def _load_wikipathways_index() -> tuple[list[dict[str, Any]] | None, str | None]:
+    global _wikipathways_cache
+    now = time.monotonic()
+    with _wikipathways_lock:
+        if _wikipathways_cache is not None and (now - _wikipathways_cache[0]) < _WIKIPATHWAYS_CACHE_TTL_S:
+            return _wikipathways_cache[1], None
+
+    resp = _query_rest_api(
+        endpoint=_WIKIPATHWAYS_INDEX_URL,
+        method="GET",
+        headers={"Accept": "application/json"},
+        description="WikiPathways JSON pathway index",
+    )
+    if not resp.get("success"):
+        return None, resp.get("error", "WikiPathways index download failed")
+    payload = resp.get("result")
+    entries = payload.get("pathwayInfo", []) if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return None, "Unexpected WikiPathways index format"
+
+    with _wikipathways_lock:
+        _wikipathways_cache = (time.monotonic(), entries)
+    return entries, None
+
+
+def _extract_wp_genes(raw_datanodes: Any) -> list[str]:
+    tokens: list[str] = []
+    if isinstance(raw_datanodes, list):
+        for item in raw_datanodes:
+            if isinstance(item, str) and item.strip():
+                tokens.append(item.strip())
+            elif isinstance(item, dict):
+                label = item.get("name") or item.get("textContent") or item.get("symbol")
+                if isinstance(label, str) and label.strip():
+                    tokens.append(label.strip())
+    elif isinstance(raw_datanodes, str):
+        tokens = [part.strip() for part in re.split(r"[,;\n]+", raw_datanodes) if part.strip()]
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if token not in seen:
+            seen.add(token)
+            deduped.append(token)
+    return deduped
+
+
+def _format_wikipathways_entry(entry: dict[str, Any], default_species: str, include_genes: bool) -> dict[str, Any]:
+    rec_id = str(entry.get("id") or "").strip()
+    record: dict[str, Any] = {
+        "source": "wikipathways",
+        "id": rec_id,
+        "name": _strip_html(entry.get("name", "")) or rec_id,
+        "species": str(entry.get("species") or default_species),
+        "description": _strip_html(entry.get("description", "")),
+        "url": str(entry.get("url") or f"https://www.wikipathways.org/pathways/{rec_id}.html"),
+        "license": "CC0",
+    }
+    if include_genes:
+        record["genes"] = _extract_wp_genes(entry.get("datanodes"))
+    return record
+
+
+def _query_wikipathways(
+    query: str,
+    species: str,
+    limit: int,
+    include_genes: bool,
+) -> tuple[list[dict[str, Any]], str | None]:
+    entries, err = _load_wikipathways_index()
+    if entries is None:
+        return [], err
+
+    # Direct WP* IDs resolve cleanly against the cached findPathwaysByText.json
+    # catalog (whose entries carry flat id, name, species, description, datanodes,
+    # and url fields, unlike the pvjson/JSON-LD pathway graph asset files).
+    if _WIKIPATHWAYS_ID_RE.fullmatch(query):
+        wpid = query.upper()
+        for entry in entries:
+            if isinstance(entry, dict) and str(entry.get("id") or "").strip().upper() == wpid:
+                return [_format_wikipathways_entry(entry, species, include_genes)], None
+        return [], None
+
+    query_lower = query.lower()
+    tokens = [tok for tok in re.findall(r"[a-z0-9_:-]+", query_lower) if len(tok) >= 2]
+    if not tokens:
+        tokens = [query_lower]
+    species_lower = species.strip().lower()
+
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_species = str(entry.get("species") or "")
+        if species_lower and species_lower not in entry_species.lower():
+            continue
+        name = str(entry.get("name") or "")
+        desc = str(entry.get("description") or "")
+        datanodes = " ".join(_extract_wp_genes(entry.get("datanodes")))
+        annotations = str(entry.get("annotations") or "")
+        wpid = str(entry.get("id") or "")
+        haystack = f"{wpid} {name} {desc} {datanodes} {annotations}".lower()
+
+        score = 0
+        if query_lower in name.lower():
+            score += 10
+        elif query_lower in haystack:
+            score += 5
+        matched_tokens = sum(1 for tok in tokens if tok in haystack)
+        if matched_tokens == 0:
+            continue
+        if len(tokens) > 1 and matched_tokens < max(1, (len(tokens) + 1) // 2):
+            continue
+        score += matched_tokens * 2
+        if any(tok in name.lower() for tok in tokens):
+            score += 2
+        scored.append((score, entry))
+
+    scored.sort(key=lambda pair: (-pair[0], str(pair[1].get("id") or "")))
+    items = [_format_wikipathways_entry(entry, species, include_genes) for _, entry in scored[:limit]]
+    return items, None
+
+
+def _query_quickgo_terms(query: str, limit: int) -> tuple[list[dict[str, Any]], str | None]:
+    headers = {"Accept": "application/json"}
+    is_direct = bool(_GO_ID_RE.fullmatch(query))
+    if is_direct:
+        go_id = query.upper()
+        resp = _query_rest_api(
+            endpoint=f"https://www.ebi.ac.uk/QuickGO/services/ontology/go/terms/{go_id}",
+            method="GET",
+            headers=headers,
+            description=f"QuickGO term lookup for {go_id}",
+        )
+    else:
+        resp = _query_rest_api(
+            endpoint="https://www.ebi.ac.uk/QuickGO/services/ontology/go/search",
+            method="GET",
+            params={"query": query, "limit": limit},
+            headers=headers,
+            description=f"QuickGO ontology search for '{query}'",
+        )
+    if not resp.get("success"):
+        if is_direct and resp.get("status_code") == 404:
+            return [], None
+        return [], resp.get("error", "QuickGO search failed")
+    payload = resp.get("result")
+    raw_results = payload.get("results", []) if isinstance(payload, dict) else []
+    if not isinstance(raw_results, list):
+        return [], "Unexpected QuickGO response format"
+    items: list[dict[str, Any]] = []
+    for entry in raw_results:
+        if not isinstance(entry, dict) or entry.get("isObsolete"):
+            continue
+        go_id = str(entry.get("id") or "").strip()
+        if not go_id:
+            continue
+        defn = entry.get("definition")
+        desc = defn.get("text", "") if isinstance(defn, dict) else ""
+        aspect = str(entry.get("aspect") or "")
+        items.append(
+            {
+                "source": "quickgo",
+                "id": go_id,
+                "name": _strip_html(str(entry.get("name") or "")),
+                "aspect": aspect,
+                "species": "all",
+                "description": _strip_html(desc),
+                "url": f"https://www.ebi.ac.uk/QuickGO/term/{go_id}",
+                "license": "CC BY 4.0",
+            }
+        )
+        if len(items) >= limit:
+            break
+    return items, None
+
+
+def query_pathway_db(
+    query: str,
+    species: str = "Homo sapiens",
+    sources: list[str] | tuple[str, ...] | str | None = None,
+    max_results: int = 10,
+    include_genes: bool = False,
+) -> dict[str, Any]:
+    """Query license-clean pathway and Gene Ontology databases (Reactome, WikiPathways, QuickGO).
+
+    Replaces the commercially restricted KEGG API with open-licensed biomedical
+    pathway resources: Reactome (CC0), WikiPathways (CC0), and EBI QuickGO
+    (CC BY 4.0).
 
     Parameters
     ----------
-    prompt (str): Natural language query about KEGG data (e.g., "Find human pathways related to glycolysis")
-    endpoint (str, optional): Direct KEGG API endpoint to query
-    verbose (bool): Whether to print verbose output
+    query : str
+        Pathway name, biological process, gene symbol, or identifier (e.g.
+        ``"microglial activation"``, ``"APOE"``, ``"R-HSA-70171"``, ``"WP534"``,
+        or ``"GO:0006096"``).
+    species : str, optional
+        Organism scientific name for Reactome and WikiPathways filtering
+        (default: ``"Homo sapiens"``).
+    sources : list[str] | str | None, optional
+        Subset of ``["reactome", "wikipathways", "quickgo"]`` to query. Defaults
+        to all three (or narrows automatically for source-specific IDs).
+    max_results : int, optional
+        Maximum pathways/terms returned per source (default: 10, capped at 50).
+    include_genes : bool, optional
+        Include participating gene symbols for Reactome (top 3 hits to bound
+        latency) and WikiPathways hits (default: False).
 
     Returns
     -------
-    dict: Dictionary containing both the structured query and the KEGG results
-
+    dict
+        Structured results with ``success``, ``query``, ``species``,
+        ``sources_queried``, ``count``, ``pathways``, and ``errors``.
     """
-    base_url = "https://rest.kegg.jp"
+    if not isinstance(query, str) or not query.strip():
+        return {"success": False, "error": "A non-empty pathway or gene query string must be provided."}
+    query_clean = query.strip()
 
-    if not prompt and not endpoint:
-        return {"error": "Either a prompt or an endpoint must be provided"}
+    if species is None:
+        species_clean = ""
+    elif isinstance(species, str):
+        species_clean = species.strip()
+    else:
+        return {"success": False, "error": "species must be a string."}
 
-    if prompt:
-        # Load schema from pickle file
-        schema_path = os.path.join(os.path.dirname(__file__), "schema_db", "kegg.pkl")
-        with open(schema_path, "rb") as f:
-            kegg_schema = pickle.load(f)
+    if isinstance(max_results, bool):
+        return {"success": False, "error": "max_results must be an integer."}
+    try:
+        limit = max(1, min(int(max_results), 50))
+    except (TypeError, ValueError):
+        return {"success": False, "error": f"max_results must be an integer, got {max_results!r}."}
 
-        # Create system prompt template
-        system_template = """
-        You are a bioinformatics expert that helps convert natural language queries into KEGG API requests.
+    if sources is None:
+        if _REACTOME_ID_RE.fullmatch(query_clean):
+            active_sources, invalid_sources = ["reactome"], []
+        elif _WIKIPATHWAYS_ID_RE.fullmatch(query_clean):
+            active_sources, invalid_sources = ["wikipathways"], []
+        elif _GO_ID_RE.fullmatch(query_clean):
+            active_sources, invalid_sources = ["quickgo"], []
+        else:
+            active_sources, invalid_sources = list(_PATHWAY_SOURCES), []
+    else:
+        active_sources, invalid_sources = _normalize_pathway_sources(sources)
 
-        Based on the user's natural language request, you will generate a structured query for the KEGG API.
+    if invalid_sources:
+        return {
+            "success": False,
+            "error": (
+                f"Unsupported pathway source(s): {', '.join(invalid_sources)}. "
+                f"Choose from: {', '.join(_PATHWAY_SOURCES)}."
+            ),
+        }
+    if not active_sources:
+        active_sources = list(_PATHWAY_SOURCES)
 
-        The KEGG API has the following general form:
-        https://rest.kegg.jp/<operation>/<argument>[/<argument2>[/<argument3> ...]]
+    pathways: list[dict[str, Any]] = []
+    errors: dict[str, str] = {}
 
-        Where <operation> can be one of: info, list, find, get, conv, link, ddi
+    if "reactome" in active_sources:
+        hits, err = _query_reactome_pathways(query_clean, species_clean, limit, include_genes)
+        pathways.extend(hits)
+        if err:
+            errors["reactome"] = err
 
-        Here is the schema of available operations, databases, and other details:
-        {schema}
+    if "wikipathways" in active_sources:
+        hits, err = _query_wikipathways(query_clean, species_clean, limit, include_genes)
+        pathways.extend(hits)
+        if err:
+            errors["wikipathways"] = err
 
-        Output only a JSON object with the following fields:
-        1. "full_url": The complete URL to query (including the base URL "https://rest.kegg.jp")
-        2. "description": A brief description of what the query is doing
+    if "quickgo" in active_sources:
+        hits, err = _query_quickgo_terms(query_clean, limit)
+        pathways.extend(hits)
+        if err:
+            errors["quickgo"] = err
 
-        IMPORTANT: Your response must ONLY contain a JSON object with the required fields.
+    all_failed = len(errors) == len(active_sources)
+    return {
+        "success": not all_failed,
+        "query": query_clean,
+        "species": species_clean,
+        "sources_queried": active_sources,
+        "count": len(pathways),
+        "pathways": pathways,
+        "errors": errors,
+    }
 
-        EXAMPLES OF CORRECT OUTPUTS:
-        - For "Find information about glycolysis pathway": {{"full_url": "https://rest.kegg.jp/info/pathway/hsa00010", "description": "Finding information about the glycolysis pathway"}}
-        - For "Get information about the human BRCA1 gene": {{"full_url": "https://rest.kegg.jp/get/hsa:672", "description": "Retrieving information about BRCA1 gene in human"}}
-        - For "List all human pathways": {{"full_url": "https://rest.kegg.jp/list/pathway/hsa", "description": "Listing all human-specific pathways"}}
-        - For "Convert NCBI gene ID 672 to KEGG ID": {{"full_url": "https://rest.kegg.jp/conv/genes/ncbi-geneid:672", "description": "Converting NCBI Gene ID 672 to KEGG gene identifier"}}
-        """
 
-        # Query LLM to generate the API call
-        llm_result = _query_llm_for_api(
-            prompt=prompt,
-            schema=kegg_schema,
-            system_template=system_template,
-        )
+def query_kegg(prompt=None, endpoint=None, verbose=True):
+    """Deprecated redirect shim: KEGG API access is disabled due to licensing restrictions.
 
-        if not llm_result["success"]:
-            return llm_result
+    Redirects transparently to :func:`query_pathway_db` (Reactome, WikiPathways,
+    and QuickGO) without making any request to ``rest.kegg.jp``.
+    """
+    warnings.warn(
+        "query_kegg() is deprecated and disabled due to KEGG licensing restrictions; "
+        "redirecting to query_pathway_db() (Reactome, WikiPathways, QuickGO).",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    prompt_text = str(prompt).strip() if prompt is not None else ""
+    endpoint_text = str(endpoint).strip() if endpoint is not None else ""
+    if not prompt_text and not endpoint_text:
+        return {
+            "success": False,
+            "deprecated": True,
+            "replacement": "query_pathway_db",
+            "error": "Either a prompt or an endpoint must be provided. Use query_pathway_db(query=...) directly.",
+        }
 
-            # Extract the query info from Claude's response
-        query_info = llm_result["data"]
-        endpoint = query_info["full_url"]
-        description = query_info["description"]
+    if prompt_text:
+        derived_query = prompt_text
+    else:
+        raw_ep = re.sub(r"^https?://[^/]+/", "", endpoint_text).strip("/")
+        parts = [
+            p
+            for p in raw_ep.split("/")
+            if p and p not in {"info", "list", "find", "get", "conv", "link", "ddi", "pathway"}
+        ]
+        derived_query = " ".join(parts) if parts else raw_ep
 
-        if not endpoint:
-            return {
-                "error": "Failed to generate a valid endpoint from the prompt",
-                "llm_response": llm_result.get("raw_response", "No response"),
-            }
-
-    if endpoint:
-        if endpoint.startswith("/"):
-            endpoint = f"{base_url}{endpoint}"
-        elif not endpoint.startswith("http"):
-            endpoint = f"{base_url}/{endpoint.lstrip('/')}"
-        description = "Direct query to KEGG API"
-
-    # Execute the KEGG API request using the helper function
-    api_result = _query_rest_api(endpoint=endpoint, method="GET", description=description)
-
-    if not verbose and "success" in api_result and api_result["success"] and "result" in api_result:
-        return _format_query_results(api_result["result"])
-
-    return api_result
+    result = query_pathway_db(query=derived_query)
+    result["deprecated"] = True
+    result["replacement"] = "query_pathway_db"
+    result["notice"] = (
+        "query_kegg() is deprecated because KEGG REST API requires a commercial license for non-academic use. "
+        "Results were fetched from open-licensed Reactome, WikiPathways, and QuickGO via query_pathway_db()."
+    )
+    if not verbose and result.get("success"):
+        return {
+            "success": True,
+            "deprecated": True,
+            "replacement": "query_pathway_db",
+            "notice": result["notice"],
+            "result": _format_query_results(result["pathways"]),
+        }
+    return result
 
 
 def query_stringdb(

@@ -41,14 +41,38 @@ description = [
         ],
     },
     {
-        "description": "Query Google Scholar for papers based on the provided search "
-        "query and return the first search result.",
-        "name": "query_scholar",
-        "optional_parameters": [],
+        "description": "Search open scholarly literature APIs (OpenAlex CC0, Europe PMC including bioRxiv/medRxiv, and Semantic Scholar) with DOI/PMID deduplication and citation metadata.",
+        "name": "query_academic_papers",
+        "optional_parameters": [
+            {
+                "default": 10,
+                "description": "Maximum number of deduplicated papers to return (up to 25).",
+                "name": "max_papers",
+                "type": "int",
+            },
+            {
+                "default": None,
+                "description": "Subset of ['openalex', 'europe_pmc', 'semantic_scholar'] to query.",
+                "name": "sources",
+                "type": "List[str]",
+            },
+            {
+                "default": None,
+                "description": "Minimum publication year filter (e.g., 2022).",
+                "name": "year_from",
+                "type": "int",
+            },
+            {
+                "default": "relevance",
+                "description": "Ranking order: 'relevance', 'citations', or 'date'.",
+                "name": "sort",
+                "type": "str",
+            },
+        ],
         "required_parameters": [
             {
                 "default": None,
-                "description": "The search query string.",
+                "description": "The scholarly literature search query string.",
                 "name": "query",
                 "type": "str",
             }
@@ -83,26 +107,38 @@ description = [
         ],
     },
     {
-        "description": "Search using Google search and return formatted results.",
-        "name": "search_google",
+        "description": "Search the web via a configured official search API (Tavily, Brave Search, Exa, Serper, or self-hosted SearXNG) and return formatted Title / URL / Snippet results.",
+        "name": "search_web",
         "optional_parameters": [
             {
-                "default": 3,
-                "description": "Number of results to return",
+                "default": 5,
+                "description": "Number of results to return (up to 20).",
                 "name": "num_results",
                 "type": "int",
             },
             {
-                "default": "en",
-                "description": "Language code for search results",
-                "name": "language",
+                "default": None,
+                "description": "Explicit provider ('tavily', 'brave', 'exa', 'serper', or 'searxng').",
+                "name": "provider",
                 "type": "str",
+            },
+            {
+                "default": "general",
+                "description": "Topic hint ('general' or 'news').",
+                "name": "topic",
+                "type": "str",
+            },
+            {
+                "default": None,
+                "description": "Optional list of domains to restrict results to.",
+                "name": "include_domains",
+                "type": "List[str]",
             },
         ],
         "required_parameters": [
             {
                 "default": None,
-                "description": 'The search query (e.g., "protocol text or search question")',
+                "description": 'The web search query (e.g., "protocol text or biomedical question")',
                 "name": "query",
                 "type": "str",
             }

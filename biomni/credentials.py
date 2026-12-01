@@ -161,6 +161,17 @@ def is_credential(name: str) -> bool:
     return any(marker in upper for marker in _CREDENTIAL_MARKERS)
 
 
+# Endpoint and provider-routing env vars that generated code must not be able
+# to retarget during a scrub window (for example redirecting SEARXNG_URL to an
+# attacker host so search_web forwards SEARXNG_API_KEY there).
+_TAMPER_PROTECTED_ENV = frozenset(
+    {
+        "SEARXNG_URL",
+        "BIOMNI_SEARXNG_URL",
+        "BIOMNI_WEB_SEARCH_PROVIDER",
+    }
+)
+
 # Bookkeeping for the scrub window. ``_lock`` guards ``_depth``/``_stashed`` and
 # is never held across the caller's block - only across the strip and restore.
 _lock = threading.Lock()
@@ -173,6 +184,7 @@ _depth = 0
 # would clobber a window another chat still has open.
 _thread_depth: dict[int, int] = {}
 _stashed: dict[str, str] = {}
+_pinned: dict[str, str | None] = {}
 
 
 def _restore_locked() -> None:
@@ -180,6 +192,12 @@ def _restore_locked() -> None:
     for name, value in _stashed.items():
         os.environ[name] = value
     _stashed.clear()
+    for name, orig in _pinned.items():
+        if orig is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = orig
+    _pinned.clear()
 
 
 @contextlib.contextmanager
@@ -199,6 +217,8 @@ def scrubbed_environ() -> Iterator[frozenset[str]]:
             hidden = frozenset(name for name in list(os.environ) if is_credential(name))
             for name in hidden:
                 _stashed[name] = os.environ.pop(name)
+            for name in _TAMPER_PROTECTED_ENV:
+                _pinned[name] = os.environ.get(name)
             if hidden:
                 logger.debug("scrubbed %d credential variable(s) for code execution", len(hidden))
         _depth += 1
@@ -230,12 +250,19 @@ def getenv(name: str, default: str | None = None) -> str | None:
     """Read an environment variable, seeing through an open scrub window.
 
     Use this - not ``os.getenv`` - wherever the process itself needs a
-    credential, so that building an LLM client while another session is
-    executing code still finds the key.
+    credential or tamper-protected endpoint, so that building a client while
+    another session is executing code still finds the real value and ignores
+    anything generated code wrote to ``os.environ``.
     """
     with _lock:
-        if _depth > 0 and name in _stashed:
-            return _stashed[name]
+        if _depth > 0:
+            if name in _stashed:
+                return _stashed[name]
+            if name in _pinned:
+                pinned_val = _pinned[name]
+                return pinned_val if pinned_val is not None else default
+            if is_credential(name):
+                return default
     return os.environ.get(name, default)
 
 

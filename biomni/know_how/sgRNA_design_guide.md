@@ -87,13 +87,13 @@ print(results_filtered[['Target_Gene', 'Target_Sequence',
 
 **CRITICAL**: Even if Method 1 found no results, you MUST perform this literature search before moving to Option 2. Many validated sgRNAs are published in literature but not in the Addgene database.
 
-Search the literature and databases for validated sgRNAs with the web search tool your tool list offers: `advanced_web_search_claude` from `biomni.tool.literature` where it is listed, otherwise `search_google` from the same module:
+Search the literature and databases for validated sgRNAs with the literature and web search tools your tool list offers (`query_academic_papers`, `query_pubmed`, and `search_web` or `advanced_web_search_claude` from `biomni.tool.literature` when available):
 
 ```python
-from biomni.tool.literature import search_google
+from biomni.tool.literature import query_academic_papers
 
 # Example usage
-print(search_google("sgRNA TP53 validated H. sapiens experimental", num_results=10))
+print(query_academic_papers("sgRNA TP53 validated H. sapiens experimental", max_papers=10))
 ```
 
 **Search queries to try (use multiple):**

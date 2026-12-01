@@ -14,6 +14,9 @@ catalogue is filtered through it on every agent build.
 from __future__ import annotations
 
 import functools
+import ipaddress
+import socket
+import urllib.parse
 from dataclasses import dataclass
 
 from biomni import credentials, env_probe
@@ -21,6 +24,146 @@ from biomni.env_probe import advertise_all, is_available
 from biomni.llm_proxy import llm_proxy_settings
 
 CLAUDE_WEB_SEARCH = "advanced_web_search_claude"
+WEB_SEARCH = "search_web"
+WEB_SEARCH_PROVIDERS: tuple[str, ...] = ("tavily", "brave", "exa", "serper", "searxng")
+
+_WEB_SEARCH_KEY_BY_PROVIDER: dict[str, str] = {
+    "tavily": "TAVILY_API_KEY",
+    "brave": "BRAVE_API_KEY",
+    "exa": "EXA_API_KEY",
+    "serper": "SERPER_API_KEY",
+}
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_AWS_IMDS_IPV6 = ipaddress.ip_address("fd00:ec2::254")
+
+
+def validate_searxng_url(raw_url: str) -> tuple[str | None, str | None]:
+    """Validate and normalize a self-hosted SearXNG base URL.
+
+    Returns ``(normalized_base_url, error_message)``. Rejects non-HTTP(S)
+    schemes, malformed hosts/ports, embedded userinfo credentials, query
+    strings, fragments, and cloud metadata / link-local hosts (SSRF defense).
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return None, "SEARXNG_URL is not configured"
+    if any(ch.isspace() for ch in cleaned):
+        return None, "SEARXNG_URL must not contain whitespace"
+
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        return None, "SEARXNG_URL is not a valid URL"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None, "SEARXNG_URL must start with http:// or https://"
+    if parsed.username is not None or parsed.password is not None:
+        return None, "SEARXNG_URL must not embed credentials in the URL; use SEARXNG_API_KEY instead"
+    if parsed.query or parsed.fragment:
+        return None, "SEARXNG_URL must be a base URL without query parameters or fragments"
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "SEARXNG_URL contains an invalid port"
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return None, "SEARXNG_URL must include a valid hostname"
+
+    if hostname in _BLOCKED_METADATA_HOSTS:
+        return None, "SEARXNG_URL points to a blocked cloud metadata hostname"
+
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            packed = socket.inet_aton(hostname)
+        except OSError:
+            packed = None
+        if packed is not None:
+            ip = ipaddress.IPv4Address(packed)
+
+    if ip is not None:
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip == _AWS_IMDS_IPV6:
+            return None, "SEARXNG_URL points to a blocked link-local or metadata IP address"
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            mapped = ip.ipv4_mapped
+            if mapped.is_link_local or mapped.is_unspecified or mapped.is_multicast:
+                return None, "SEARXNG_URL points to a blocked link-local or metadata IP address"
+
+    path = (parsed.path or "").rstrip("/")
+    if path.lower().endswith("/search"):
+        path = path[: -len("/search")].rstrip("/")
+
+    host_netloc = f"[{hostname}]" if ip is not None and isinstance(ip, ipaddress.IPv6Address) else hostname
+    if port is not None:
+        host_netloc = f"{host_netloc}:{port}"
+    normalized = f"{scheme}://{host_netloc}{path}"
+    return normalized, None
+
+
+def resolve_web_search_backend(provider: str | None = None) -> tuple[str | None, str | None, str | None]:
+    """Resolve ``(provider_name, api_key_or_base_url, error_message)`` for ``search_web``.
+
+    Shared by :mod:`biomni.tool.availability` and :mod:`biomni.tool.literature`
+    so availability gating and runtime dispatch cannot drift. All env vars
+    (including tamper-protected ``SEARXNG_URL`` / ``BIOMNI_WEB_SEARCH_PROVIDER``)
+    are read through :func:`biomni.credentials.getenv`.
+    """
+    requested_raw = provider if provider is not None else credentials.getenv("BIOMNI_WEB_SEARCH_PROVIDER")
+    requested = (requested_raw or "").strip().lower() if isinstance(requested_raw, str) else ""
+    if provider is not None and not isinstance(provider, str):
+        return None, None, "web search provider must be a string"
+    if requested and requested not in WEB_SEARCH_PROVIDERS:
+        return (
+            None,
+            None,
+            f"unsupported web search provider '{requested}' (expected one of {', '.join(WEB_SEARCH_PROVIDERS)})",
+        )
+
+    candidates = (requested,) if requested else WEB_SEARCH_PROVIDERS
+    searx_err: str | None = None
+    for name in candidates:
+        if name == "searxng":
+            raw_url = (credentials.getenv("SEARXNG_URL") or "").strip() or (
+                credentials.getenv("BIOMNI_SEARXNG_URL") or ""
+            ).strip()
+            if raw_url:
+                normalized, url_err = validate_searxng_url(raw_url)
+                if url_err is None and normalized is not None:
+                    return "searxng", normalized, None
+                searx_err = url_err
+        else:
+            env_name = _WEB_SEARCH_KEY_BY_PROVIDER[name]
+            key = (credentials.getenv(env_name) or "").strip()
+            if key:
+                return name, key, None
+
+    if requested == "searxng":
+        return None, None, searx_err or "web search provider 'searxng' requires SEARXNG_URL, which is not configured"
+    if requested:
+        env_name = _WEB_SEARCH_KEY_BY_PROVIDER[requested]
+        return None, None, f"web search provider '{requested}' requires {env_name}, which is not configured"
+    if searx_err:
+        return None, None, searx_err
+    return (
+        None,
+        None,
+        "no web search provider is configured (set TAVILY_API_KEY, BRAVE_API_KEY, EXA_API_KEY, "
+        "SERPER_API_KEY, or SEARXNG_URL)",
+    )
+
 
 _ORIG_IS_AVAILABLE = env_probe.is_available
 _ORIG_HAS_DISTRIBUTION = env_probe._has_distribution
@@ -163,6 +306,19 @@ TOOL_REQUIREMENTS: dict[str, ToolRequirement] = {
 }
 
 
+def search_web_problem() -> str | None:
+    """Why ``search_web`` cannot run here, or ``None`` if a web search backend is configured.
+
+    Per policy (D2), ``search_web`` uses only official keyed search APIs
+    (Tavily, Brave, Exa, Serper) or a self-hosted SearXNG instance and is
+    hidden from the agent when none is configured.
+    """
+    _backend, _cred, error = resolve_web_search_backend()
+    if error is None:
+        return None
+    return f"{WEB_SEARCH}: {error}."
+
+
 def claude_web_search_problem() -> str | None:
     """Why ``advanced_web_search_claude`` cannot run here, or ``None`` if it can.
 
@@ -177,9 +333,14 @@ def claude_web_search_problem() -> str | None:
     except ValueError:
         proxied = True
     if proxied:
+        fallback = (
+            "Use search_web() or query_academic_papers() instead."
+            if search_web_problem() is None
+            else "Use query_academic_papers(), query_pubmed(), or query_arxiv() instead."
+        )
         return (
             f"{CLAUDE_WEB_SEARCH} is not available in this deployment: model calls go through the platform's "
-            "LLM proxy, and this tool would call Anthropic directly. Use search_google() instead."
+            f"LLM proxy, and this tool would call Anthropic directly. {fallback}"
         )
 
     from biomni.config import default_config
@@ -230,6 +391,10 @@ def unavailable_tools() -> dict[str, str]:
     if claude_problem:
         problems[CLAUDE_WEB_SEARCH] = claude_problem
 
+    web_problem = search_web_problem()
+    if web_problem:
+        problems[WEB_SEARCH] = web_problem
+
     skip_pkgs = advertise_all()
     probe_cache: dict[str, bool] = {}
     for tool_name in TOOL_REQUIREMENTS:
@@ -244,8 +409,13 @@ __all__ = [
     "CLAUDE_WEB_SEARCH",
     "TOOL_REQUIREMENTS",
     "ToolRequirement",
+    "WEB_SEARCH",
+    "WEB_SEARCH_PROVIDERS",
     "claude_web_search_problem",
     "clear_probe_cache",
+    "resolve_web_search_backend",
+    "search_web_problem",
     "tool_requirement_problem",
     "unavailable_tools",
+    "validate_searxng_url",
 ]
