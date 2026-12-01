@@ -470,7 +470,7 @@ description = [
     },
     {
         "description": "Create visualization plots for registration results. "
-        "Generates comparison plots, difference images, overlays, and metric charts.",
+        "Generates side-by-side comparison plots, difference images, and color overlays.",
         "name": "create_registration_visualization",
         "optional_parameters": [
             {

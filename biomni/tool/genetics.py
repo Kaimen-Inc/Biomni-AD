@@ -889,9 +889,10 @@ def identify_transcription_factor_binding_sites(sequence, tf_name, threshold=0.8
     log += "## Step 1: Retrieving transcription factor PWM\n"
 
     try:
-        # Search for the TF in JASPAR database
-        jaspar_url = f"https://jaspar.genereg.net/api/v1/matrix/?name={tf_name}"
-        response = requests.get(jaspar_url)
+        # Search for the TF in JASPAR database (current ELIXIR host)
+        jaspar_url = "https://jaspar.elixir.no/api/v1/matrix/"
+        response = requests.get(jaspar_url, params={"name": tf_name}, timeout=(10, 30))
+        response.raise_for_status()
         tf_data = response.json()
 
         if not tf_data["results"] or len(tf_data["results"]) == 0:
@@ -903,8 +904,9 @@ def identify_transcription_factor_binding_sites(sequence, tf_name, threshold=0.8
         log += f"Found PWM with ID: {matrix_id}\n"
 
         # Retrieve the PWM
-        pwm_url = f"https://jaspar.genereg.net/api/v1/matrix/{matrix_id}.pfm"
-        pwm_response = requests.get(pwm_url)
+        pwm_url = f"https://jaspar.elixir.no/api/v1/matrix/{matrix_id}.pfm"
+        pwm_response = requests.get(pwm_url, timeout=(10, 30))
+        pwm_response.raise_for_status()
 
         # Parse the PWM
         handle = io.StringIO(pwm_response.text)

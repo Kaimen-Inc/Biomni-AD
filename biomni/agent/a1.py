@@ -1593,12 +1593,18 @@ For all analyses in this run:
         """The search-first tool order, naming only functions this agent can call.
 
         A function the model is told to prefer but cannot call is a failed step
-        on nearly every question, so the Claude web search is named only where
-        this deployment advertises it (see biomni/tool/availability.py).
+        on nearly every question, so optional tools (Claude web search,
+        Protocols.io) are named only where this deployment advertises them
+        (see biomni/tool/availability.py).
         """
         claude = self._advertises_tool(CLAUDE_WEB_SEARCH)
         web_search = f"`{CLAUDE_WEB_SEARCH}()` or `search_google()`" if claude else "`search_google()`"
-        protocol_search = f"{CLAUDE_WEB_SEARCH}()" if claude else "search_google()"
+        protocol_tools = []
+        if self._advertises_tool("search_protocols"):
+            protocol_tools.append("search_protocols()")
+        protocol_tools.append(f"{CLAUDE_WEB_SEARCH}()" if claude else "search_google()")
+        protocol_tools.extend(["list_local_protocols()", "read_local_protocol()"])
+        protocol_list = ", ".join(protocol_tools[:-1]) + f", and {protocol_tools[-1]}"
         return f"""
 TOOL PRIORITY - ALWAYS FOLLOW THIS ORDER:
 1. **Web & literature search first**: Before writing any analysis code, use web/literature tools to gather information:
@@ -1611,7 +1617,7 @@ TOOL PRIORITY - ALWAYS FOLLOW THIS ORDER:
 This priority order is especially important - retrieving information is faster and more reliable than generating it from scratch. When in doubt, search first.
 
 PROTOCOL GENERATION:
-If the user requests an experimental protocol, use search_protocols(), {protocol_search}, list_local_protocols(), and read_local_protocol() to generate an accurate protocol. Include details such as reagents (with catalog numbers if available), equipment specifications, replicate requirements, error handling, and troubleshooting - but ONLY include information found in these resources. Do not make up specifications, catalog numbers, or equipment details. Prioritize accuracy over completeness.
+If the user requests an experimental protocol, use {protocol_list} to generate an accurate protocol. Include details such as reagents (with catalog numbers if available), equipment specifications, replicate requirements, error handling, and troubleshooting - but ONLY include information found in these resources. Do not make up specifications, catalog numbers, or equipment details. Prioritize accuracy over completeness.
 """
 
     def _generate_system_prompt(

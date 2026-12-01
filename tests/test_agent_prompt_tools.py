@@ -65,3 +65,16 @@ def test_the_claude_web_search_is_named_only_when_advertised():
     text = _StubAgent(withheld)._tool_priority_instructions()
     assert "advanced_web_search_claude" not in text
     assert "search_google()" in text
+
+
+def test_search_protocols_is_named_only_when_advertised():
+    catalogue = _full_catalogue()
+    assert "search_protocols()" in _StubAgent(catalogue)._tool_priority_instructions()
+
+    withheld = {
+        module: [api for api in apis if api["name"] != "search_protocols"] for module, apis in catalogue.items()
+    }
+    text = _StubAgent(withheld)._tool_priority_instructions()
+    assert "search_protocols" not in text
+    assert "list_local_protocols()" in text
+    assert "read_local_protocol()" in text

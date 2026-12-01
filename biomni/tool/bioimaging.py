@@ -10,13 +10,27 @@ import requests
 
 matplotlib.use("Agg")  # Use non-interactive backend
 import numpy as np
-import torch
-import torch.serialization
 
-# Apply safe globals for torch serialization
-torch.serialization.add_safe_globals([tuple, list, dict, set, int, float, str, bytes, bytearray])
-torch.serialization.add_safe_globals([complex, slice, range])
-torch.serialization.add_safe_globals([np.core.multiarray.scalar])
+
+def _configure_torch_safe_globals():
+    """Import torch lazily and register safe serialization globals for nnUNet."""
+    try:
+        import torch
+        import torch.serialization
+    except ImportError as exc:
+        raise ImportError("torch is required for nnUNet segmentation. Install PyTorch to use this tool.") from exc
+
+    if hasattr(torch.serialization, "add_safe_globals"):
+        safe_types = [tuple, list, dict, set, int, float, str, bytes, bytearray, complex, slice, range]
+        # NumPy 2.x moved multiarray under numpy._core; support both layouts.
+        np_core = getattr(np, "_core", None) or getattr(np, "core", None)
+        np_multiarray = getattr(np_core, "multiarray", None) if np_core is not None else None
+        scalar_type = getattr(np_multiarray, "scalar", None) if np_multiarray is not None else None
+        if scalar_type is not None:
+            safe_types.append(scalar_type)
+        torch.serialization.add_safe_globals(safe_types)
+    return torch
+
 
 # Configure logging
 if TYPE_CHECKING:  # names for annotations only - never imported at run time
@@ -440,7 +454,9 @@ class SegmentationTool:
 
         logging.info(f"Using model: {model_folder}")
 
-        # Patch torch.load for compatibility
+        # Patch torch.load for compatibility (imported lazily so non-nnUNet tools
+        # stay importable in CPU-only images where torch is not installed).
+        torch = _configure_torch_safe_globals()
         original_torch_load = torch.load
 
         def patched_torch_load(*args, **kwargs):
@@ -1459,3 +1475,167 @@ def calculate_similarity_metrics(image1_path: str, image2_path: str) -> dict[str
     image1 = tool.load_image(image1_path)
     image2 = tool.load_image(image2_path)
     return tool.calculate_similarity_metrics(image1, image2)
+
+
+def create_registration_visualization(
+    fixed_image_path: str,
+    moving_image_path: str,
+    registered_image_path: str,
+    output_dir: str,
+    prefix: str = "registration",
+) -> dict[str, str]:
+    """Create comparison, difference, and overlay plots for image registration results.
+
+    Args:
+        fixed_image_path: Path to the reference (fixed) image file
+        moving_image_path: Path to the original moving image file
+        registered_image_path: Path to the registered image file
+        output_dir: Directory to save visualization files
+        prefix: Prefix for output files (default: "registration")
+
+    Returns:
+        Dictionary mapping plot names to saved PNG file paths
+    """
+    import matplotlib.pyplot as plt
+    import SimpleITK as sitk
+
+    os.makedirs(output_dir, exist_ok=True)
+    tool = ImageRegistrationTool()
+    fixed_img = tool.load_image(fixed_image_path)
+    moving_img = tool.load_image(moving_image_path)
+    registered_img = tool.load_image(registered_image_path)
+
+    def _align_sitk_to_fixed(candidate_img, reference_img):
+        sitk_image_cls = getattr(sitk, "Image", None)
+        if not (
+            isinstance(sitk_image_cls, type)
+            and isinstance(candidate_img, sitk_image_cls)
+            and isinstance(reference_img, sitk_image_cls)
+            and candidate_img.GetDimension() == reference_img.GetDimension()
+            and candidate_img.GetSize() != reference_img.GetSize()
+            and hasattr(sitk, "Resample")
+            and hasattr(sitk, "Transform")
+        ):
+            return candidate_img
+
+        # Multi-component vector images (for example 2D RGB PNGs) can reject
+        # scalar defaultPixelValue=0.0 in SimpleITK; let the 2D grayscale/resize
+        # fallback handle them cleanly.
+        num_components = getattr(candidate_img, "GetNumberOfComponentsPerPixel", None)
+        if callable(num_components) and num_components() > 1:
+            return candidate_img
+
+        dim = reference_img.GetDimension()
+        identity_enum = getattr(sitk, "sitkIdentity", None)
+        try:
+            transform = sitk.Transform(dim, identity_enum) if identity_enum is not None else sitk.Transform()
+            return sitk.Resample(
+                candidate_img,
+                reference_img,
+                transform,
+                getattr(sitk, "sitkLinear", 2),
+                0.0,
+                candidate_img.GetPixelID(),
+            )
+        except RuntimeError as exc:
+            logger.warning("SimpleITK resample failed (%s); falling back to 2D slice resizing.", exc)
+            return candidate_img
+
+    moving_img = _align_sitk_to_fixed(moving_img, fixed_img)
+    registered_img = _align_sitk_to_fixed(registered_img, fixed_img)
+
+    fixed = np.asarray(sitk.GetArrayFromImage(fixed_img), dtype=np.float64)
+    moving = np.asarray(sitk.GetArrayFromImage(moving_img), dtype=np.float64)
+    registered = np.asarray(sitk.GetArrayFromImage(registered_img), dtype=np.float64)
+
+    def _to_2d_grayscale(arr: np.ndarray, label: str) -> np.ndarray:
+        if arr.size == 0 or arr.ndim < 2:
+            raise ValueError(f"{label} image must be non-empty and at least 2D, got shape {arr.shape}")
+        # Collapse trailing RGB/RGBA color channels before slicing spatial depth axes.
+        if arr.ndim >= 3 and arr.shape[-1] in (3, 4):
+            arr = arr[..., :3].mean(axis=-1)
+        while arr.ndim > 2:
+            arr = arr[arr.shape[0] // 2]
+        return arr
+
+    def _match_shape_2d(arr: np.ndarray, target_shape: tuple[int, int]) -> np.ndarray:
+        if arr.shape == target_shape:
+            return arr
+        row_idx = np.linspace(0, arr.shape[0] - 1, target_shape[0]).round().astype(int)
+        col_idx = np.linspace(0, arr.shape[1] - 1, target_shape[1]).round().astype(int)
+        return arr[np.ix_(row_idx, col_idx)]
+
+    fixed_2d = _to_2d_grayscale(fixed, "Fixed")
+    moving_2d = _match_shape_2d(_to_2d_grayscale(moving, "Moving"), fixed_2d.shape)
+    registered_2d = _match_shape_2d(_to_2d_grayscale(registered, "Registered"), fixed_2d.shape)
+
+    def _finite_array(arr: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(arr), arr, 0.0)
+
+    def _norm(arr: np.ndarray) -> np.ndarray:
+        finite_mask = np.isfinite(arr)
+        if not np.any(finite_mask):
+            return np.zeros_like(arr, dtype=np.float64)
+        vals = arr[finite_mask]
+        lo, hi = float(np.min(vals)), float(np.max(vals))
+        if hi <= lo:
+            return np.zeros_like(arr, dtype=np.float64)
+        scaled = np.where(finite_mask, (arr - lo) / (hi - lo), 0.0)
+        return np.clip(scaled, 0.0, 1.0)
+
+    outputs: dict[str, str] = {}
+
+    # 1. Side-by-side comparison plot
+    comparison_path = os.path.join(output_dir, f"{prefix}_comparison.png")
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    try:
+        for ax, img, title in (
+            (axes[0], _finite_array(fixed_2d), "Fixed"),
+            (axes[1], _finite_array(moving_2d), "Moving"),
+            (axes[2], _finite_array(registered_2d), "Registered"),
+        ):
+            ax.imshow(img, cmap="gray")
+            ax.set_title(title)
+            ax.axis("off")
+        fig.tight_layout()
+        fig.savefig(comparison_path, dpi=150, bbox_inches="tight")
+    finally:
+        plt.close(fig)
+    outputs["comparison"] = comparison_path
+
+    # 2. Difference image (before vs after registration) with shared intensity scale
+    diff_before = _finite_array(np.abs(fixed_2d - moving_2d))
+    diff_after = _finite_array(np.abs(fixed_2d - registered_2d))
+    shared_vmax = max(float(np.max(diff_before)), float(np.max(diff_after)), 1e-12)
+    diff_path = os.path.join(output_dir, f"{prefix}_difference.png")
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    try:
+        axes[0].imshow(diff_before, cmap="hot", vmin=0.0, vmax=shared_vmax)
+        axes[0].set_title("|Fixed - Moving|")
+        axes[0].axis("off")
+        axes[1].imshow(diff_after, cmap="hot", vmin=0.0, vmax=shared_vmax)
+        axes[1].set_title("|Fixed - Registered|")
+        axes[1].axis("off")
+        fig.tight_layout()
+        fig.savefig(diff_path, dpi=150, bbox_inches="tight")
+    finally:
+        plt.close(fig)
+    outputs["difference"] = diff_path
+
+    # 3. Color overlay (Fixed = magenta, Registered = green)
+    overlay_path = os.path.join(output_dir, f"{prefix}_overlay.png")
+    f_norm = _norm(fixed_2d)
+    r_norm = _norm(registered_2d)
+    rgb = np.stack([f_norm, r_norm, f_norm], axis=-1)
+    fig, ax = plt.subplots(figsize=(6, 6))
+    try:
+        ax.imshow(rgb)
+        ax.set_title("Overlay (Fixed=Magenta, Registered=Green)")
+        ax.axis("off")
+        fig.tight_layout()
+        fig.savefig(overlay_path, dpi=150, bbox_inches="tight")
+    finally:
+        plt.close(fig)
+    outputs["overlay"] = overlay_path
+
+    return outputs
