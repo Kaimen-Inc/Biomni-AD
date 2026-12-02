@@ -526,7 +526,7 @@ def test_model_supports_vision_and_tamper_protection(monkeypatch):
 
     assert model_supports_vision("claude-sonnet-4-5") is True
     assert model_supports_vision("anthropic.claude-3-5-sonnet-20241022-v2:0", source="Bedrock") is True
-    assert model_supports_vision("amazon.nova-pro-v1:0", source="Bedrock") is False
+    assert model_supports_vision("amazon.nova-pro-v1:0", source="Bedrock") is True
     assert model_supports_vision("gpt-4o") is True
     assert model_supports_vision("gpt-4-turbo") is True
     assert model_supports_vision("gpt-4-turbo-preview") is False

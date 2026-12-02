@@ -75,7 +75,7 @@ except ModuleNotFoundError:
 
 import chainlit as cl
 from biomni.artifact import build_run_id, snapshot_files
-from biomni.config import default_config, resolve_data_lake_root, resolve_default_llm
+from biomni.config import default_config, resolve_data_lake_root, resolve_default_llm, resolve_session_agent_llm
 from biomni.health import register_health_routes
 from biomni.identity import (
     Login,
@@ -1500,16 +1500,20 @@ async def _open_session(resumed_thread: dict | None = None) -> None:
         agent_type = "a1" if str(profile).upper() == "A1" else "ad1"
 
     label = "AD1" if agent_type == "ad1" else "A1"
+    # When BIOMNI_LLM/BIOMNI_LLM_MODEL is unset and BIOMNI_MODEL_ROUTES defines
+    # an "agent" route, pass llm=None so A1 honors all fields of that route
+    # while non-agent routes (e.g. fast/vision only) preserve DEFAULT_LLM.
+    explicit_agent_llm: str | None = resolve_session_agent_llm(DEFAULT_LLM)
     emit_event("chat_start", agent_type=agent_type, llm=DEFAULT_LLM, resumed=resumed)
     try:
         if agent_type == "ad1":
             from biomni.agent.ad1 import AD1
 
-            agent = await run_in_executor(lambda: AD1(llm=DEFAULT_LLM))
+            agent = await run_in_executor(lambda: AD1(llm=explicit_agent_llm))
         else:
             from biomni.agent.a1 import A1
 
-            agent = await run_in_executor(lambda: A1(llm=DEFAULT_LLM))
+            agent = await run_in_executor(lambda: A1(llm=explicit_agent_llm))
         cl.user_session.set("agent", agent)
         cl.user_session.set("agent_type", agent_type)
         cl.user_session.set("history", resumed_history or [])

@@ -68,10 +68,7 @@ def model_supports_vision(model: str | None, source: str | None = None) -> bool:
         return False
     if _TEXT_ONLY_MODEL_RE.search(name):
         return False
-    # ChatBedrock only translates OpenAI-style image_url data URIs for Anthropic
-    # Claude models; Amazon Nova requires Bedrock Converse and fails on ChatBedrock.
-    if source == "Bedrock" and "nova-" in name.lower():
-        return False
+    del source
     return bool(_VISION_MODEL_RE.search(name))
 
 
@@ -148,7 +145,7 @@ def _proxy_chat_model(
     """A chat model that reaches ``model`` through the platform LLM proxy."""
     if not settings.api_key:
         raise ValueError("BIOMNI_LLM_PROXY_URL is set but BIOMNI_LLM_PROXY_API_KEY is not; the proxy needs its token.")
-    if settings.schema == "anthropic":
+    if settings.schema_for_model(model) == "anthropic":
         return cast(
             "BaseChatModel",
             _anthropic_proxy_class()(
@@ -208,21 +205,27 @@ def _openai_key_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+_OPENAI_O_SERIES_RE = re.compile(r"^o\d(?:$|-)", re.IGNORECASE)
+
+
 def resolve_source(
     model: str,
     source: SourceType | None = None,
     base_url: str | None = None,
+    *,
+    ignore_env_source: bool = False,
 ) -> SourceType:
     """Resolve the provider source for a model string.
 
     Mirrors the auto-detection logic in :func:`get_llm` but is callable
-    independently so callers (e.g. the A1 agent) can know the resolved
-    source without re-implementing the heuristic.
+    independently so callers (e.g. the A1 agent and ModelRouter) can know the
+    resolved source without re-implementing the heuristic.
 
     Precedence: a configured LLM proxy (``BIOMNI_LLM_PROXY_URL``) -> explicit
-    ``source`` arg -> ``LLM_SOURCE`` / ``BIOMNI_SOURCE`` env vars -> model-name
-    prefix heuristics -> ``base_url`` presence -> Azure-Anthropic env detection.
-    Raises ``ValueError`` if the source can't be determined.
+    ``source`` arg -> ``LLM_SOURCE`` / ``BIOMNI_SOURCE`` env vars (unless
+    ``ignore_env_source=True``) -> model-name prefix heuristics -> ``base_url``
+    presence -> Azure-Anthropic env detection. Raises ``ValueError`` if the
+    source can't be determined.
 
     The proxy outranks even an explicit ``source``: on a platform that routes
     model access through one, it is the only way to a model, and a call site
@@ -238,17 +241,18 @@ def resolve_source(
             raise ValueError("source 'LLMProxy' needs BIOMNI_LLM_PROXY_URL to be set")
         return source
 
-    env_source = os.getenv("LLM_SOURCE") or os.getenv("BIOMNI_SOURCE")
-    if env_source == "LLMProxy":
-        raise ValueError("LLM_SOURCE=LLMProxy needs BIOMNI_LLM_PROXY_URL to be set")
-    if env_source in ALLOWED_SOURCES:
-        return cast("SourceType", env_source)
+    if not ignore_env_source:
+        env_source = credentials.getenv("LLM_SOURCE") or credentials.getenv("BIOMNI_SOURCE")
+        if env_source == "LLMProxy":
+            raise ValueError("LLM_SOURCE=LLMProxy needs BIOMNI_LLM_PROXY_URL to be set")
+        if env_source in ALLOWED_SOURCES:
+            return cast("SourceType", env_source)
 
     if model.startswith("claude-"):
         return "Anthropic"
     if model.startswith("gpt-oss"):
         return "Ollama"
-    if model.startswith("gpt-"):
+    if model.startswith("gpt-") or _OPENAI_O_SERIES_RE.match(model):
         return "OpenAI"
     if model.startswith("azure-"):
         return "AzureOpenAI"
@@ -263,16 +267,76 @@ def resolve_source(
         for name in ("llama", "mistral", "qwen", "gemma", "phi", "dolphin", "orca", "vicuna", "deepseek")
     ):
         return "Ollama"
-    if model.startswith(("anthropic.claude-", "amazon.titan-", "meta.llama-", "mistral.", "cohere.", "ai21.", "us.")):
-        return "Bedrock"
-    if (
-        credentials.getenv("AZURE_ANTHROPIC_API_KEY")
-        and os.getenv("ENDPOINT_URL")
-        and "anthropic" in os.getenv("ENDPOINT_URL", "")
+    if model.startswith(
+        (
+            "anthropic.claude-",
+            "amazon.titan-",
+            "amazon.nova-",
+            "meta.llama-",
+            "mistral.",
+            "cohere.",
+            "ai21.",
+            "us.",
+            "eu.",
+        )
     ):
+        return "Bedrock"
+    azure_endpoint = credentials.getenv("ENDPOINT_URL")
+    if credentials.getenv("AZURE_ANTHROPIC_API_KEY") and azure_endpoint and "anthropic" in azure_endpoint:
         return "Anthropic"
 
     raise ValueError("Unable to determine model source. Please specify 'source' parameter.")
+
+
+def _build_native_gemini_chat_model(
+    model: str,
+    *,
+    temperature: float,
+    stop_sequences: list[str] | None,
+    max_retries: int,
+    request_timeout: float | None,
+    missing_pkg_msg: str,
+) -> BaseChatModel:
+    """Build a native ``ChatGoogleGenerativeAI`` client that enforces ``stop_sequences``."""
+    try:
+        from langchain_google_genai import ChatGoogleGenerativeAI
+    except ImportError as exc:
+        raise ImportError(missing_pkg_msg) from exc
+
+    gemini_kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "google_api_key": _own_key("GEMINI_API_KEY", "Gemini"),
+        "max_retries": max_retries,
+    }
+    if request_timeout is not None:
+        gemini_kwargs["timeout"] = request_timeout
+
+    if not stop_sequences:
+        return ChatGoogleGenerativeAI(**gemini_kwargs)
+
+    default_stops = list(stop_sequences)
+
+    class _ChatGoogleGenerativeAIWithStop(ChatGoogleGenerativeAI):  # type: ignore[valid-type, misc]
+        """``ChatGoogleGenerativeAI`` that injects default stop sequences on every turn."""
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
+            return super()._generate(
+                messages,
+                stop=default_stops if stop is None else stop,
+                run_manager=run_manager,
+                **kwargs,
+            )
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
+            return await super()._agenerate(
+                messages,
+                stop=default_stops if stop is None else stop,
+                run_manager=run_manager,
+                **kwargs,
+            )
+
+    return cast("BaseChatModel", _ChatGoogleGenerativeAIWithStop(**gemini_kwargs))
 
 
 def get_llm(
@@ -390,10 +454,30 @@ def get_llm(
                 model=model,
                 temperature=1,  # Set to default value for gpt-5, will be removed in payload
                 stop_sequences=stop_sequences,
-                base_url=os.getenv("OPENAI_BASE_URL"),
+                base_url=credentials.getenv("OPENAI_BASE_URL"),
                 **_openai_key_kwargs(),
                 use_responses_api=True,
                 output_version="v0",
+                max_retries=max_retries,
+                timeout=request_timeout,
+            )
+        elif _REASONING_MODEL_RE.match(model):
+            # OpenAI o-series reasoning models (o1/o3/o4) reject non-default
+            # temperature and `stop` sequences on Chat Completions (matching
+            # _openai_proxy_class).
+            class _ChatOpenAIReasoningNoStopTemp(ChatOpenAI):
+                def _get_request_payload(self, input_, *, stop=None, **kwargs):  # type: ignore[override]
+                    payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+                    payload.pop("stop", None)
+                    payload.pop("temperature", None)
+                    return payload
+
+            return _ChatOpenAIReasoningNoStopTemp(
+                model=model,
+                temperature=1,  # default; stripped from payload by subclass
+                stop_sequences=stop_sequences,
+                base_url=credentials.getenv("OPENAI_BASE_URL"),
+                **_openai_key_kwargs(),
                 max_retries=max_retries,
                 timeout=request_timeout,
             )
@@ -402,7 +486,7 @@ def get_llm(
                 model=model,
                 temperature=temperature,
                 stop_sequences=stop_sequences,
-                base_url=os.getenv("OPENAI_BASE_URL"),
+                base_url=credentials.getenv("OPENAI_BASE_URL"),
                 **_openai_key_kwargs(),
                 max_retries=max_retries,
                 timeout=request_timeout,
@@ -418,7 +502,9 @@ def get_llm(
         API_VERSION = "2024-12-01-preview"
         # Derive deployment name: strip "azure-" prefix if present, else fall back to DEPLOYMENT_NAME env var
         deployment = (
-            model.replace("azure-", "") if model.startswith("azure-") else (os.getenv("DEPLOYMENT_NAME") or model)
+            model.replace("azure-", "")
+            if model.startswith("azure-")
+            else (credentials.getenv("DEPLOYMENT_NAME") or model)
         )
 
         # Some Azure-hosted models (e.g. gpt-5.*) reject any temperature value other
@@ -431,7 +517,7 @@ def get_llm(
 
         return _AzureChatOpenAINoTemp(
             api_key=_secret(credentials.getenv("AZURE_OPENAI_API_KEY") or credentials.getenv("OPENAI_API_KEY")),
-            azure_endpoint=os.getenv("ENDPOINT_URL") or os.getenv("OPENAI_ENDPOINT"),
+            azure_endpoint=credentials.getenv("ENDPOINT_URL") or credentials.getenv("OPENAI_ENDPOINT"),
             azure_deployment=deployment,
             api_version=API_VERSION,
             temperature=1,  # default; will be stripped from payload by subclass
@@ -447,9 +533,9 @@ def get_llm(
                 "langchain-anthropic package is required for Anthropic models. Install with: pip install langchain-anthropic"
             )
 
-        azure_endpoint = os.getenv("ENDPOINT_URL")
+        azure_endpoint = credentials.getenv("ENDPOINT_URL")
         uses_azure_anthropic = bool(azure_endpoint and "azure.com" in azure_endpoint and "anthropic" in azure_endpoint)
-        azure_deployment = os.getenv("DEPLOYMENT_NAME")
+        azure_deployment = credentials.getenv("DEPLOYMENT_NAME")
 
         # Azure Anthropic routes by deployment name rather than canonical Claude model IDs.
         if uses_azure_anthropic and azure_deployment and model.startswith("claude-"):
@@ -465,7 +551,7 @@ def get_llm(
         if anthropic_key is None:
             anthropic_key = credentials.getenv("ANTHROPIC_API_KEY")
         if anthropic_base_url is None:
-            anthropic_base_url = os.getenv("ANTHROPIC_BASE_URL")
+            anthropic_base_url = credentials.getenv("ANTHROPIC_BASE_URL")
 
         # Ensure ANTHROPIC_API_KEY is loaded from bash_profile if not in environment
         if not anthropic_key:
@@ -508,17 +594,37 @@ def get_llm(
         )
 
     elif source == "Gemini":
-        # If you want to use ChatGoogleGenerativeAI, you need to pass the stop sequences upon invoking the model.
-        # return ChatGoogleGenerativeAI(
-        #     model=model,
-        #     temperature=temperature,
-        #     google_api_key=api_key,
-        # )
+        # Opt-in native langchain-google-genai client (or fallback when
+        # langchain-openai is absent). Default uses Google's OpenAI-compatible
+        # endpoint; both paths enforce stop_sequences on every turn.
+        use_native_gemini = (credentials.getenv("BIOMNI_GEMINI_NATIVE") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if use_native_gemini:
+            return _build_native_gemini_chat_model(
+                model,
+                temperature=temperature,
+                stop_sequences=stop_sequences,
+                max_retries=max_retries,
+                request_timeout=request_timeout,
+                missing_pkg_msg=(
+                    "langchain-google-genai is required when BIOMNI_GEMINI_NATIVE=true. "
+                    "Install with: pip install langchain-google-genai"
+                ),
+            )
         try:
             from langchain_openai import ChatOpenAI
         except ImportError:
-            raise ImportError(  # noqa: B904
-                "langchain-openai package is required for Gemini models. Install with: pip install langchain-openai"
+            return _build_native_gemini_chat_model(
+                model,
+                temperature=temperature,
+                stop_sequences=stop_sequences,
+                max_retries=max_retries,
+                request_timeout=request_timeout,
+                missing_pkg_msg="langchain-openai or langchain-google-genai is required for Gemini models.",
             )
         return ChatOpenAI(
             model=model,
@@ -563,20 +669,48 @@ def get_llm(
 
     elif source == "Bedrock":
         try:
+            import langchain_aws
             from langchain_aws import ChatBedrock
         except ImportError:
             raise ImportError(  # noqa: B904
                 "langchain-aws package is required for Bedrock models. Install with: pip install langchain-aws"
             )
-        # Bedrock retry config lives on the boto3 client; pass through via
-        # ``config`` kwarg when available. Older langchain-aws versions don't
-        # accept ``config`` directly, so build defensively.
+        # Pass IAM AWS credentials explicitly from the credential vault so
+        # building a Bedrock client while another session runs inside
+        # scrubbed_environ() still finds env-supplied IAM keys (note:
+        # AWS_BEARER_TOKEN_BEDROCK is still resolved from env by botocore; see
+        # credentials.py).
         bedrock_kwargs: dict[str, Any] = {
             "model": model,
             "temperature": temperature,
             "stop_sequences": stop_sequences,
-            "region_name": os.getenv("AWS_REGION", "us-east-1"),
+            "region_name": os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1",
         }
+        aws_key_id = credentials.getenv("AWS_ACCESS_KEY_ID")
+        aws_secret = credentials.getenv("AWS_SECRET_ACCESS_KEY")
+        aws_token = credentials.getenv("AWS_SESSION_TOKEN")
+        if aws_key_id and aws_secret:
+            bedrock_kwargs["aws_access_key_id"] = _secret(aws_key_id)
+            bedrock_kwargs["aws_secret_access_key"] = _secret(aws_secret)
+            if aws_token:
+                bedrock_kwargs["aws_session_token"] = _secret(aws_token)
+        try:
+            from botocore.config import Config as BotocoreConfig
+
+            boto_cfg_kwargs: dict[str, Any] = {
+                "retries": {"max_attempts": max(1, max_retries + 1), "mode": "standard"},
+            }
+            if request_timeout is not None:
+                boto_cfg_kwargs["read_timeout"] = request_timeout
+            bedrock_kwargs["config"] = BotocoreConfig(**boto_cfg_kwargs)
+        except ImportError:
+            pass
+
+        # Amazon Nova models require the Bedrock Converse API for multimodal and
+        # modern tool/message handling; Anthropic Claude models stay on ChatBedrock
+        # which natively forwards Anthropic cache_control breakpoints.
+        if "nova-" in model.lower() and hasattr(langchain_aws, "ChatBedrockConverse"):
+            return cast("BaseChatModel", langchain_aws.ChatBedrockConverse(**bedrock_kwargs))
         return ChatBedrock(**bedrock_kwargs)
 
     elif source == "Custom":

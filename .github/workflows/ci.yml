@@ -139,9 +139,13 @@ jobs:
             biomni/identity.py \
             biomni/llm.py \
             biomni/llm_proxy.py \
+            biomni/llm_resilience.py \
+            biomni/llm_router.py \
+            biomni/message_utils.py \
             biomni/observability.py \
             biomni/status.py \
             biomni/tool/availability.py \
+            biomni/tool/support_tools.py \
             biomni/workspace_prefs.py \
             chainlit_ui/graph_stream.py \
             chainlit_ui/llm_failures.py \

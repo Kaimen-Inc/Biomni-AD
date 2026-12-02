@@ -23,6 +23,7 @@ class ToolRetriever:
         model: str | None = None,
         enable_prompt_caching: bool | None = None,
         usage_tracker: Any = None,
+        router: Any = None,
     ) -> dict:
         """Use a prompt-based approach to retrieve the most relevant resources for a query.
 
@@ -119,8 +120,8 @@ IMPORTANT GUIDELINES:
         resolved_model = model
         cache_enabled = enable_prompt_caching
 
-        # Use the provided LLM or create a new one
-        if llm is None:
+        # Use the provided LLM or create a new one (skip when a router will dispatch)
+        if llm is None and router is None:
             # Route the fallback through get_llm so it inherits LLM resilience
             # config (max_retries / request_timeout -> provider-SDK 429/5xx
             # backoff). A fresh BiomniConfig() honors BIOMNI_LLM_* env overrides,
@@ -161,13 +162,24 @@ IMPORTANT GUIDELINES:
                     )
                     if not is_non_anthropic_client:
                         resolved_source = candidate_source
-            if cache_enabled is None:
+            if cache_enabled is None and router is None:
                 from biomni.config import default_config
 
                 cache_enabled = bool(getattr(default_config, "enable_prompt_caching", True))
 
-        # Invoke the LLM
-        if hasattr(llm, "invoke"):
+        # Invoke via ModelRouter ("fast" role) when supplied and customized, so
+        # retrieval gets dedicated fast-model dispatch, caching, and failover.
+        if router is not None and hasattr(router, "invoke"):
+            response = router.invoke(
+                "fast",
+                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],
+                cache_system=True,
+                rolling_prefix=False,
+                usage_tracker=usage_tracker,
+                enable_prompt_caching=cache_enabled,
+            )
+            response_content = response.content
+        elif hasattr(llm, "invoke"):
             # For LangChain-style LLMs: place static catalog in SystemMessage and
             # query in HumanMessage so prompt caches hit across queries.
             messages = prepare_messages_for_cache(
