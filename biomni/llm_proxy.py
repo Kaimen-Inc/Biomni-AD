@@ -22,7 +22,6 @@ headers live in :mod:`biomni.llm`.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
@@ -69,11 +68,11 @@ def llm_proxy_settings() -> LLMProxySettings | None:
     Raises ``ValueError`` for a schema it does not know, so a typo fails loudly
     instead of quietly speaking the wrong API.
     """
-    raw = os.getenv("BIOMNI_LLM_PROXY_URL", "").strip().rstrip("/")
+    raw = (credentials.getenv("BIOMNI_LLM_PROXY_URL") or "").strip().rstrip("/")
     if not raw:
         return None
     root = raw[: -len("/v1")] if raw.endswith("/v1") else raw
-    schema = (os.getenv("BIOMNI_LLM_PROXY_SCHEMA") or "openai").strip().lower()
+    schema = (credentials.getenv("BIOMNI_LLM_PROXY_SCHEMA") or "openai").strip().lower()
     if schema not in get_args(ProxySchema):
         raise ValueError(f"BIOMNI_LLM_PROXY_SCHEMA must be 'openai' or 'anthropic', not {schema!r}")
     return LLMProxySettings(

@@ -33,6 +33,47 @@ ALLOWED_SOURCES: set[str] = set(get_args(SourceType))
 # proxy exactly as on OpenAI's own API (see the gpt-5 handling in get_llm).
 _REASONING_MODEL_RE = re.compile(r"^(?:gpt-5|o\d)", re.IGNORECASE)
 
+# Models known to lack native image input support even if their family prefix
+# overlaps with a multimodal family (checked before _VISION_MODEL_RE).
+_TEXT_ONLY_MODEL_RE = re.compile(
+    r"(?:^|[/:._-])(?:o1-mini|o1-preview|o3-mini|gpt-3\.5|gpt-4-turbo-preview|"
+    r"gpt-4-0125-preview|gpt-4-1106-preview|claude-2|claude-instant|"
+    r"deepseek-r1|deepseek-chat|deepseek-coder|qwen2\.5-coder)(?:$|[/:._-])",
+    re.IGNORECASE,
+)
+
+# Model families known to accept native multimodal image_url content blocks.
+_VISION_MODEL_RE = re.compile(
+    r"(?:claude-(?:3|4|sonnet-4|opus-4|haiku-4)|gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-4-vision|gpt-5|"
+    r"(?:^|[/:._-])o(?:1|3|4)(?:$|[/:._-])|gemini-(?:1\.5|2|2\.5|3)|"
+    r"nova-(?:lite|pro|premier)|pixtral|llava|gemma-3|qwen2(?:\.5)?-?vl|llama-?3\.2(?:-\d+b)?-vision)",
+    re.IGNORECASE,
+)
+
+
+def model_supports_vision(model: str | None, source: str | None = None) -> bool:
+    """Return whether ``model`` accepts native multimodal ``image_url`` blocks.
+
+    Operators can override detection explicitly via ``BIOMNI_MODEL_SUPPORTS_VISION``
+    (``true`` or ``false``) for custom or privately named proxy deployments.
+    """
+    override = (credentials.getenv("BIOMNI_MODEL_SUPPORTS_VISION") or "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+
+    name = (model or "").strip()
+    if not name:
+        return False
+    if _TEXT_ONLY_MODEL_RE.search(name):
+        return False
+    # ChatBedrock only translates OpenAI-style image_url data URIs for Anthropic
+    # Claude models; Amazon Nova requires Bedrock Converse and fails on ChatBedrock.
+    if source == "Bedrock" and "nova-" in name.lower():
+        return False
+    return bool(_VISION_MODEL_RE.search(name))
+
 
 def _with_identity_headers(payload: dict) -> dict:
     """Add the proxy's identity headers to one request's SDK arguments.

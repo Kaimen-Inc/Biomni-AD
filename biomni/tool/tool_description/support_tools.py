@@ -71,4 +71,80 @@ description = [
             }
         ],
     },
+    {
+        "description": "Inspect one or more local image files (PNG, JPEG, TIFF, WebP, BMP, GIF, or SVG) visually so the agent can examine generated plots, microscopy images, gels, or figures directly in the next ReAct turn. Also checks for blank/uniform plots.",
+        "name": "view_images",
+        "optional_parameters": [
+            {
+                "name": "max_dim",
+                "type": "int",
+                "description": "Maximum width or height in pixels after aspect-preserving downscaling (default: 1568)",
+                "default": 1568,
+            },
+            {
+                "name": "detail",
+                "type": "str",
+                "description": "Vision detail hint: 'auto', 'low', or 'high' (default: 'auto')",
+                "default": "auto",
+            },
+        ],
+        "required_parameters": [
+            {
+                "name": "paths",
+                "type": "str|list[str]",
+                "description": "Path or list of paths to local image files to visually inspect",
+                "default": None,
+            }
+        ],
+    },
+    {
+        "description": "Inspect a local PDF file or HTTPS PDF URL by extracting page text (pypdf) and optionally rendering selected pages as images (pypdfium2) for visual inspection of figures, tables, and charts.",
+        "name": "view_pdf",
+        "optional_parameters": [
+            {
+                "name": "pages",
+                "type": "str|int|list[int]",
+                "description": "1-based page selection such as '1-5', '1,3,5-7', 'all', 2, or [1, 2] (default: '1-5')",
+                "default": "1-5",
+            },
+            {
+                "name": "render_pages",
+                "type": "bool",
+                "description": "Whether to render selected pages as images for visual inspection (default: True)",
+                "default": True,
+            },
+            {
+                "name": "extract_text",
+                "type": "bool",
+                "description": "Whether to extract text from selected pages via pypdf (default: True)",
+                "default": True,
+            },
+            {
+                "name": "dpi",
+                "type": "int",
+                "description": "Rendering resolution in DPI when render_pages=True (default: 150, range 72-300)",
+                "default": 150,
+            },
+            {
+                "name": "max_dim",
+                "type": "int",
+                "description": "Maximum rendered page dimension in pixels (default: 1568)",
+                "default": 1568,
+            },
+            {
+                "name": "detail",
+                "type": "str",
+                "description": "Vision detail hint: 'auto', 'low', or 'high' (default: 'auto')",
+                "default": "auto",
+            },
+        ],
+        "required_parameters": [
+            {
+                "name": "source",
+                "type": "str",
+                "description": "Local path to a PDF file or a public HTTPS URL pointing to a PDF",
+                "default": None,
+            }
+        ],
+    },
 ]
