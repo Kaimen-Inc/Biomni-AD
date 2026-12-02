@@ -93,6 +93,7 @@ from biomni.identity import (
     trust_auth_headers,
 )
 from biomni.llm_proxy import describe_llm_proxy, llm_proxy_settings, proxy_identity_problem
+from biomni.message_utils import extract_message_text
 from biomni.observability import (
     RunHeartbeat,
     bind_run,
@@ -152,8 +153,8 @@ def _extract_final_answer(state: dict) -> str:
     """Extract the final answer text from the last agent state, for history storage."""
     if not state or "messages" not in state:
         return ""
-    last_content = state["messages"][-1].content
-    if not isinstance(last_content, str):
+    last_content = extract_message_text(state["messages"][-1].content)
+    if not last_content:
         return ""
     solution_match = re.search(r"<solution>(.*?)</solution>", last_content, re.DOTALL)
     if solution_match:
@@ -2178,7 +2179,7 @@ async def _stream_execution(
             async for state in stream_langgraph(agent.app, inputs, config):
                 final_state = state
                 message = state["messages"][-1]
-                content = message.content if isinstance(message.content, str) else ""
+                content = extract_message_text(message.content)
 
                 if not content or content == prompt:
                     continue
@@ -2266,8 +2267,8 @@ async def _stream_execution(
     # agent's, never the user's own question, which is what the last message is
     # when the model produced nothing at all.
     if not solution_found and final_state and not isinstance(final_state["messages"][-1], HumanMessage):
-        last_content = final_state["messages"][-1].content
-        if isinstance(last_content, str):
+        last_content = extract_message_text(final_state["messages"][-1].content)
+        if last_content:
             cleaned = re.sub(r"<execute>.*?</execute>", "", last_content, flags=re.DOTALL)
             cleaned = re.sub(r"<observation>.*?</observation>", "", cleaned, flags=re.DOTALL)
             cleaned = cleaned.strip()

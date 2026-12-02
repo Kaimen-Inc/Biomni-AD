@@ -227,12 +227,20 @@ class TestPdfSummary:
 
 
 class TestRobustness:
-    def test_one_message_that_cannot_be_printed_does_not_blank_the_trace(self, tmp_path, caplog):
-        """List content with a block that has no type makes ``pretty_print`` raise."""
+    def test_one_message_that_cannot_be_printed_does_not_blank_the_trace(self, tmp_path, caplog, monkeypatch):
+        """A message whose ``pretty_print`` raises must not blank the rest of the trace."""
+        from biomni.agent import a1 as a1_module
+
         broken = AIMessage(content=[{"text": "no type on this block"}])
         messages = [HumanMessage(content=PROMPT), broken, AIMessage(content="Done.")]
-        with pytest.raises(KeyError):
-            pretty_print(broken, printout=False)
+        real_pretty_print = pretty_print
+
+        def _flaky_pretty_print(msg, printout=True):
+            if msg is broken:
+                raise RuntimeError("pretty_print failure")
+            return real_pretty_print(msg, printout=printout)
+
+        monkeypatch.setattr(a1_module, "pretty_print", _flaky_pretty_print)
         agent = _chat_driven_agent(messages)
         path = tmp_path / "trace.json"
 

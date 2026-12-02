@@ -125,6 +125,8 @@ BIOMNI_USER_DATA_HOST_PATH=/mnt/data         # Default: unset. Compose only: the
                                              #          when the path exists inside the container)
 BIOMNI_TIMEOUT_SECONDS=1200                 # Default: 600  (per code/tool step)
 BIOMNI_LLM=model_name                        # Default: claude-sonnet-4-5 (BIOMNI_LLM_MODEL is an alias)
+BIOMNI_VISION_LLM=gpt-4o                     # Default: unset (vision fallback for view_images/view_pdf when BIOMNI_LLM is text-only)
+BIOMNI_MODEL_SUPPORTS_VISION=true            # Default: auto-detected from model name; override true/false if needed
 BIOMNI_TEMPERATURE=0.7                      # Default: 0.7
 BIOMNI_USE_TOOL_RETRIEVER=true             # Default: true
 BIOMNI_AUTO_NETWORK_LIMITED_MODE=true      # Default: true
@@ -408,6 +410,8 @@ All are optional; the defaults are what a single-user local run wants.
 | `BIOMNI_LLM_PROXY_URL` | unset | Routes every model call through a platform LLM proxy, such as GRIP's in front of Azure AI Foundry, ahead of every provider setting. Each request carries the proxy's token as a bearer token and the session's user and workspace ids as `X-User-Id` and `X-Workspace-Id`, and a call with no gateway identity behind it is not sent. See [grip_deployment.md](grip_deployment.md#llm-proxy). |
 | `BIOMNI_LLM_PROXY_API_KEY` | unset | The proxy's token. `/readyz` reports not ready until it is set, and while `BIOMNI_TRUST_AUTH_HEADERS` is off, since the proxy then refuses every call. |
 | `BIOMNI_LLM_PROXY_SCHEMA` | `openai` | The API to speak to the proxy: `openai` calls `/v1/chat/completions`, `anthropic` calls `/v1/messages`. |
+| `BIOMNI_VISION_LLM` | unset | Optional vision-capable fallback model used when the primary model is text-only and the agent calls `view_images()` or `view_pdf()`. Behind `BIOMNI_LLM_PROXY_URL`, this model is also routed through the proxy with session identity headers. |
+| `BIOMNI_MODEL_SUPPORTS_VISION` | auto | Override native multimodal image-input detection (`true` or `false`) for custom or privately named proxy deployments. |
 
 ### Storage
 

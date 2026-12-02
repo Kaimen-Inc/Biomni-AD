@@ -292,6 +292,8 @@ TOOL_REQUIREMENTS: dict[str, ToolRequirement] = {
     "reconstruct_3d_face_from_mri": ToolRequirement(packages=("SimpleITK", "nibabel")),
     # support_tools
     "download_synapse_data": ToolRequirement(env_any=("SYNAPSE_AUTH_TOKEN",)),
+    "view_images": ToolRequirement(packages=("Pillow",)),
+    "view_pdf": ToolRequirement(packages=("Pillow", "pypdf", "pypdfium2")),
     # systems_biology
     "query_chatnt": ToolRequirement(packages=("transformers", "torch")),
     # protocols.io API (requires a bearer token)

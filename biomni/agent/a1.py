@@ -21,6 +21,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
+from biomni import credentials
 from biomni.artifact import (
     build_run_id as _shared_build_run_id,
 )
@@ -35,12 +36,17 @@ from biomni.credentials import scrubbed_environ
 from biomni.env_probe import filter_library_catalog
 from biomni.fs_scan import scan_directory
 from biomni.know_how import KnowHowLoader
-from biomni.llm import SourceType, get_llm, resolve_source
+from biomni.llm import SourceType, get_llm, model_supports_vision, resolve_source
 from biomni.llm_resilience import LLMUsageTracker, prepare_messages_for_cache, supports_prompt_caching
+from biomni.message_utils import extract_message_text
 from biomni.model.retriever import ToolRetriever
 from biomni.observability import emit_event
 from biomni.tool.availability import CLAUDE_WEB_SEARCH, WEB_SEARCH
-from biomni.tool.support_tools import run_python_repl
+from biomni.tool.support_tools import (
+    clear_pending_media,
+    consume_pending_media,
+    run_python_repl,
+)
 from biomni.tool.tool_registry import ToolRegistry
 from biomni.utils import (
     check_and_download_s3_files,
@@ -339,16 +345,29 @@ class A1:
         reason = meta.get("stop_reason") or meta.get("finish_reason")
         return str(reason) if reason else None
 
-    def _emit_llm_call(self, response: Any, elapsed_s: float, *, status: str, usage=None, error_type=None) -> None:
+    def _emit_llm_call(
+        self,
+        response: Any,
+        elapsed_s: float,
+        *,
+        status: str,
+        usage=None,
+        error_type=None,
+        model: str | None = None,
+        source: str | None = None,
+        role: str | None = None,
+    ) -> None:
         """Emit one ``llm_call`` telemetry event. Best-effort; never raises."""
         try:
             fields: dict[str, Any] = {
                 "status": status,
                 "latency_ms": round(elapsed_s * 1000, 1),
-                "model": self._llm_model_name,
-                "source": self._llm_source,
+                "model": model if model is not None else getattr(self, "_llm_model_name", None),
+                "source": source if source is not None else getattr(self, "_llm_source", None),
                 "step": getattr(self, "_react_step", None),
             }
+            if role is not None:
+                fields["role"] = role
             if error_type is not None:
                 fields["error_type"] = error_type
             if response is not None:
@@ -368,6 +387,205 @@ class A1:
     def llm_usage_summary(self) -> dict:
         """Return a snapshot of LLM token usage for this agent instance."""
         return self.usage_tracker.summary()
+
+    def _primary_model_supports_vision(self) -> bool:
+        """Whether this agent's primary chat model accepts native image_url blocks."""
+        model_name = getattr(self, "_llm_model_name", None)
+        if not model_name and hasattr(self, "llm"):
+            model_name = getattr(self.llm, "model_name", None) or getattr(self.llm, "model", None)
+        return model_supports_vision(model_name, getattr(self, "_llm_source", None))
+
+    def _get_vision_llm(self):
+        """Return a configured vision fallback chat model for text-only primary models, or None.
+
+        Checks an attached ModelRouter first (if present), then ``BIOMNI_VISION_LLM``
+        (read via :func:`biomni.credentials.getenv` so generated code cannot retarget it).
+        Always builds via :func:`biomni.llm.get_llm` without forcing the primary model's
+        ``source``/``base_url`` so a local text-only primary can pair with a cloud vision
+        fallback, while GRIP's LLM proxy still takes precedence whenever configured.
+        """
+        router = getattr(self, "router", None)
+        if router is not None and hasattr(router, "get"):
+            try:
+                return router.get("vision")
+            except Exception:
+                logger.debug("vision route unavailable on router", exc_info=True)
+        vision_model = (credentials.getenv("BIOMNI_VISION_LLM") or "").strip()
+        if not vision_model:
+            return None
+        proxy_key = (
+            credentials.getenv("BIOMNI_LLM_PROXY_URL") or "",
+            credentials.getenv("BIOMNI_LLM_PROXY_SCHEMA") or "",
+        )
+        cache_key = (vision_model, proxy_key)
+        cached = getattr(self, "_vision_llm_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        try:
+            vision_llm = get_llm(
+                model=vision_model,
+                temperature=default_config.temperature,
+                max_retries=default_config.llm_max_retries,
+                request_timeout=default_config.llm_request_timeout,
+            )
+        except Exception:
+            logger.warning("Could not initialize BIOMNI_VISION_LLM=%r", vision_model, exc_info=True)
+            return None
+        self._vision_llm_cache = (cache_key, vision_llm)
+        return vision_llm
+
+    @staticmethod
+    def _prune_old_multimodal_images(
+        messages: list[BaseMessage],
+        *,
+        max_live_observations: int = 2,
+        max_total_image_bytes: int = 12 * 1024 * 1024,
+    ) -> None:
+        """Bound inline ``image_url`` blocks retained in ``state['messages']`` across turns.
+
+        Keeps at most ``max_live_observations`` recent multimodal ``HumanMessage``
+        observations (within ``max_total_image_bytes`` decoded payload) live; older
+        ``image_url`` blocks are replaced in-place with compact text placeholders so
+        multi-turn runs stay below provider request-size limits (HTTP 413) and
+        ``MemorySaver`` checkpoints do not balloon in RAM.
+        """
+        live_obs = 0
+        live_bytes = 0
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if not isinstance(msg, HumanMessage) or not isinstance(msg.content, list):
+                continue
+            img_bytes = 0
+            has_images = False
+            for block in msg.content:
+                if isinstance(block, dict) and block.get("type") == "image_url":
+                    has_images = True
+                    img_obj = block.get("image_url")
+                    url = img_obj.get("url", "") if isinstance(img_obj, dict) else ""
+                    if isinstance(url, str):
+                        payload = url.split(",", 1)[1] if "," in url else url
+                        img_bytes += (len(payload) * 3) // 4
+            if not has_images:
+                continue
+            keep_live = live_obs < max_live_observations and (
+                live_obs == 0 or live_bytes + img_bytes <= max_total_image_bytes
+            )
+            if keep_live:
+                live_obs += 1
+                live_bytes += img_bytes
+            else:
+                pruned_blocks: list[Any] = []
+                for block in msg.content:
+                    if isinstance(block, dict) and block.get("type") == "image_url":
+                        pruned_blocks.append(
+                            {
+                                "type": "text",
+                                "text": "[Earlier visual attachment omitted to stay within context/memory budget]",
+                            }
+                        )
+                    else:
+                        pruned_blocks.append(block)
+                messages[idx] = HumanMessage(content=pruned_blocks, additional_kwargs=dict(msg.additional_kwargs))
+
+    def _build_multimodal_observation(
+        self,
+        continuation: str,
+        pending_media: list[dict[str, Any]],
+    ) -> HumanMessage:
+        """Attach queued visual media natively on vision models, or route via vision fallback (D4)."""
+        if not pending_media:
+            return HumanMessage(content=continuation)
+
+        if self._primary_model_supports_vision():
+            blocks: list[str | dict[Any, Any]] = [{"type": "text", "text": continuation}]
+            for item in pending_media:
+                blocks.append(
+                    {
+                        "type": "text",
+                        "text": f"[Visual attachment: {item.get('label', 'image')} ({item.get('width')}x{item.get('height')})]",
+                    }
+                )
+                blocks.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": item["data_url"], "detail": item.get("detail", "auto")},
+                    }
+                )
+            return HumanMessage(content=blocks)
+
+        labels = ", ".join(str(item.get("label", "image")) for item in pending_media)
+        vision_llm = self._get_vision_llm()
+        if vision_llm is None:
+            fallback_note = (
+                "\n\n[Visual inspection fallback: the active model does not support native image inputs and "
+                f"BIOMNI_VISION_LLM is not configured. Queued visual attachments ({labels}) were not passed as images.]"
+            )
+            return HumanMessage(content=continuation + fallback_note)
+
+        vision_blocks: list[str | dict[Any, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    "Describe these scientific figure(s) or PDF page(s) accurately and concisely for an analysis agent. "
+                    "Report axis labels, legend entries, key numeric values/trends, layout issues, overlapping text, "
+                    "or blank panels. Do not invent values not visible in the image."
+                ),
+            }
+        ]
+        for item in pending_media:
+            vision_blocks.append({"type": "text", "text": f"Attachment: {item.get('label', 'image')}"})
+            vision_blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": item["data_url"], "detail": item.get("detail", "auto")},
+                }
+            )
+        vision_model_name = (
+            getattr(vision_llm, "model", None)
+            or getattr(vision_llm, "model_name", None)
+            or (credentials.getenv("BIOMNI_VISION_LLM") or "").strip()
+            or "vision"
+        )
+        try:
+            vision_source = resolve_source(vision_model_name)
+        except Exception:
+            vision_source = None
+
+        started = time.monotonic()
+        try:
+            vision_resp = vision_llm.invoke([HumanMessage(content=vision_blocks)])
+            usage = None
+            try:
+                if hasattr(self, "usage_tracker") and self.usage_tracker is not None:
+                    usage = self.usage_tracker.record(vision_resp)
+            except Exception:
+                logger.debug("vision fallback usage tracking failed", exc_info=True)
+            self._emit_llm_call(
+                vision_resp,
+                time.monotonic() - started,
+                status="ok",
+                usage=usage,
+                model=vision_model_name,
+                source=vision_source,
+                role="vision",
+            )
+            vision_summary = extract_message_text(getattr(vision_resp, "content", vision_resp)).strip()
+        except Exception as exc:
+            self._emit_llm_call(
+                None,
+                time.monotonic() - started,
+                status="error",
+                error_type=type(exc).__name__,
+                model=vision_model_name,
+                source=vision_source,
+                role="vision",
+            )
+            logger.warning("Vision fallback model invocation failed: %s", exc, exc_info=True)
+            vision_summary = f"Vision fallback call failed ({type(exc).__name__}: {exc})."
+
+        return HumanMessage(
+            content=(f'{continuation}\n\n<vision_summary attachments="{labels}">\n{vision_summary}\n</vision_summary>')
+        )
 
     def _begin_run(self) -> None:
         """Reset per-run telemetry counters and arm the wall-clock deadline.
@@ -2221,7 +2439,9 @@ Each library is listed with its description to help you understand its functiona
                 print("parsing error...")
 
                 error_count = sum(
-                    1 for m in state["messages"] if isinstance(m, AIMessage) and "There are no tags" in m.content
+                    1
+                    for m in state["messages"]
+                    if isinstance(m, AIMessage) and "There are no tags" in extract_message_text(m.content)
                 )
 
                 if error_count >= 2:
@@ -2245,7 +2465,7 @@ Each library is listed with its description to help you understand its functiona
             return state
 
         def execute(state: AgentState) -> AgentState:
-            last_message = state["messages"][-1].content
+            last_message = extract_message_text(state["messages"][-1].content)
             # Only add the closing tag if it's not already there
             if "<execute>" in last_message and "</execute>" not in last_message:
                 last_message += "</execute>"
@@ -2307,8 +2527,9 @@ Each library is listed with its description to help you understand its functiona
                 # Otherwise, run as Python code
                 else:
                     language = "python"
-                    # Clear any previous plots before execution
+                    # Clear any previous plots and queued visual attachments before execution
                     self._clear_execution_plots()
+                    clear_pending_media()
 
                     # Inject custom functions into the Python execution environment
                     self._inject_custom_functions_to_repl()
@@ -2349,6 +2570,8 @@ Each library is listed with its description to help you understand its functiona
                     print(f"Warning: Could not capture plots from execution: {e}")
                     execution_plots = []
 
+                pending_media = consume_pending_media() if language == "python" else []
+
                 if self._is_network_or_api_failure(str(result)):
                     self._enable_network_limited_mode(str(result))
 
@@ -2371,7 +2594,9 @@ Each library is listed with its description to help you understand its functiona
                     "(unchecked), continue to the next step using <execute>. "
                     "Only use <solution> when ALL steps are [✓] completed."
                 )
-                state["messages"].append(HumanMessage(content=continuation))
+                state["messages"].append(self._build_multimodal_observation(continuation, pending_media))
+                if pending_media:
+                    self._prune_old_multimodal_images(state["messages"])
 
             return state
 
@@ -2414,9 +2639,10 @@ Each library is listed with its description to help you understand its functiona
                 feedback = self._invoke_llm(messages + [HumanMessage(content=feedback_prompt)])
 
                 # Add feedback as a new message
+                feedback_text = extract_message_text(getattr(feedback, "content", feedback))
                 state["messages"].append(
                     HumanMessage(
-                        content=f"Wait... this is not enough to solve the task. Here are some feedbacks for improvement:\n{feedback.content}"
+                        content=f"Wait... this is not enough to solve the task. Here are some feedbacks for improvement:\n{feedback_text}"
                     )
                 )
                 self.critic_count += 1
@@ -2648,7 +2874,7 @@ Each library is listed with its description to help you understand its functiona
             except Exception as _e:
                 print(f"Warning: Could not save run artifacts: {_e}")
 
-        return self.log, message.content
+        return self.log, extract_message_text(message.content)
 
     def go_stream(self, prompt) -> Generator[dict, None, None]:
         """Execute the agent with the given prompt and return a generator that yields each step.
@@ -2778,18 +3004,7 @@ Each library is listed with its description to help you understand its functiona
     @staticmethod
     def _extract_llm_text(response) -> str:
         """Extract plain text from potentially structured LLM response content."""
-        content = getattr(response, "content", "")
-        if isinstance(content, list):
-            text_parts: list[str] = []
-            for block in content:
-                if isinstance(block, dict):
-                    btype = block.get("type")
-                    if btype in ("text", "output_text", "redacted_text"):
-                        part = block.get("text") or block.get("content") or ""
-                        if isinstance(part, str):
-                            text_parts.append(part)
-            return "".join(text_parts)
-        return str(content or "")
+        return extract_message_text(getattr(response, "content", ""))
 
     _summarize_topic_for_run_id = staticmethod(_shared_summarize_topic_for_run_id)
 
@@ -3062,7 +3277,7 @@ Each library is listed with its description to help you understand its functiona
 
         for msg in self.raw_log:
             msg_type = getattr(msg, "type", "")
-            msg_content = getattr(msg, "content", "")
+            msg_content = extract_message_text(getattr(msg, "content", ""))
 
             if msg_type in ["human", "system"]:
                 # Check if this human message carries an observation result
@@ -3465,7 +3680,7 @@ Each library is listed with its description to help you understand its functiona
         normalized = []
         for message in messages:
             if hasattr(message, "content"):
-                content = str(message.content)
+                content = extract_message_text(message.content)
             else:
                 content = str(message)
 
@@ -4004,25 +4219,26 @@ Each library is listed with its description to help you understand its functiona
             for s in self.app.stream(inputs, stream_mode="values", config=config):
                 t_step = time() - t
                 message = s["messages"][-1]
+                msg_text = extract_message_text(message.content)
 
                 # Skip the first message which is the input task
-                if message.content == text_input:
+                if msg_text == text_input:
                     t = time()
                     continue
 
                 # Process the message
-                if isinstance(message.content, str):
+                if msg_text:
                     # Extract thinking/reasoning part (text before any tags)
                     tag_positions = []
                     for tag in ["<execute>", "<solution>", "<observation>"]:
-                        pos = message.content.find(tag)
+                        pos = msg_text.find(tag)
                         if pos != -1:
                             tag_positions.append(pos)
 
                     # If there are tags, extract the text before the first tag
                     if tag_positions:
                         first_tag_pos = min(tag_positions)
-                        thinking = message.content[:first_tag_pos].strip()
+                        thinking = msg_text[:first_tag_pos].strip()
                         if thinking:
                             inner_history.append(
                                 ChatMessage(
@@ -4034,7 +4250,7 @@ Each library is listed with its description to help you understand its functiona
                             yield inner_history, main_history
 
                     # Check for solution tag
-                    solution_match = re.search(r"<solution>(.*?)</solution>", message.content, re.DOTALL)
+                    solution_match = re.search(r"<solution>(.*?)</solution>", msg_text, re.DOTALL)
                     if solution_match and not solution_found:
                         solution = solution_match.group(1).strip()
                         main_history.append(
@@ -4049,7 +4265,7 @@ Each library is listed with its description to help you understand its functiona
                         yield inner_history, main_history
 
                     # Check for execute tag
-                    execute_match = re.search(r"<execute>(.*?)</execute>", message.content, re.DOTALL)
+                    execute_match = re.search(r"<execute>(.*?)</execute>", msg_text, re.DOTALL)
                     if execute_match:
                         code = execute_match.group(1).strip()
                         language = "python"
@@ -4075,7 +4291,7 @@ Each library is listed with its description to help you understand its functiona
                         yield inner_history, main_history
 
                     # Check for observation
-                    observation_match = re.search(r"<observation>(.*?)</observation>", message.content, re.DOTALL)
+                    observation_match = re.search(r"<observation>(.*?)</observation>", msg_text, re.DOTALL)
                     if observation_match:
                         observation = observation_match.group(1).strip()
 
@@ -4166,7 +4382,7 @@ Each library is listed with its description to help you understand its functiona
 
             # If no solution was found, add the final message
             if not solution_found:
-                final_message = s["messages"][-1].content if s["messages"] else ""
+                final_message = extract_message_text(s["messages"][-1].content) if s["messages"] else ""
                 solution_match = re.search(r"<solution>(.*?)</solution>", final_message, re.DOTALL)
                 if solution_match:
                     solution = solution_match.group(1).strip()

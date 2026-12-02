@@ -475,6 +475,9 @@ def load_pickle(file):
         return pickle.load(f)
 
 
+from biomni.message_utils import extract_message_text
+
+
 def pretty_print(message, printout=True):
     if isinstance(message, tuple):
         title = message
@@ -484,11 +487,18 @@ def pretty_print(message, printout=True):
             title += f"\nName: {message.name}"
 
         for i in message.content:
-            if i["type"] == "text":
-                title += f"\n{i['text']}\n"
-            elif i["type"] == "tool_use":
-                title += f"\nTool: {i['name']}"
-                title += f"\nInput: {i['input']}"
+            if isinstance(i, str):
+                title += f"\n{i}\n"
+            elif isinstance(i, dict):
+                btype = i.get("type")
+                if btype in ("text", "input_text", "output_text", "redacted_text"):
+                    text = i.get("text") if isinstance(i.get("text"), str) else i.get("content", "")
+                    title += f"\n{text}\n"
+                elif btype == "tool_use":
+                    title += f"\nTool: {i.get('name')}"
+                    title += f"\nInput: {i.get('input')}"
+                elif btype in ("image_url", "image", "input_image"):
+                    title += "\n[Attached image]\n"
         if printout:
             print(f"{title}")
     else:
@@ -1142,18 +1152,19 @@ def check_and_download_s3_files(
     return download_results
 
 
-def clean_message_content(content: str) -> str:
-    """Clean message content by removing ANSI escape codes.
+def clean_message_content(content: Any) -> str:
+    """Clean message content by extracting text and removing ANSI escape codes.
 
-    This function removes ANSI escape sequences (like color codes) from text content
-    that might be present in terminal output or console messages. This ensures clean
-    text for markdown generation and PDF conversion.
+    This function normalizes multimodal content blocks to plain text and removes
+    ANSI escape sequences (like color codes) from text content that might be
+    present in terminal output or console messages. This ensures clean text for
+    markdown generation and PDF conversion.
 
     Args:
-        content: The raw message content that may contain ANSI escape codes
+        content: The raw message content (string or content-block list)
 
     Returns:
-        Cleaned content with ANSI escape codes removed
+        Cleaned text content with ANSI escape codes removed
 
     Example:
         >>> clean_message_content("Hello \x1b[31mworld\x1b[0m!")
@@ -1161,7 +1172,7 @@ def clean_message_content(content: str) -> str:
     """
     import re
 
-    return re.sub(r"\x1b\[[0-9;]*m", "", content)
+    return re.sub(r"\x1b\[[0-9;]*m", "", extract_message_text(content))
 
 
 def should_skip_message(clean_output: str) -> bool:

@@ -12,6 +12,7 @@ from langchain_core.messages import HumanMessage
 from biomni.agent.a1 import A1
 from biomni.agent.ad_data_downloader import download_ad_catalog_data
 from biomni.fs_scan import scan_directory
+from biomni.message_utils import extract_message_text
 from biomni.tool.availability import CLAUDE_WEB_SEARCH, WEB_SEARCH
 
 try:
@@ -328,7 +329,7 @@ class AD1(A1):
         last_content = ""
         try:
             if hasattr(self, "_conversation_state") and self._conversation_state:
-                last_content = self._conversation_state["messages"][-1].content
+                last_content = extract_message_text(self._conversation_state["messages"][-1].content)
         except (KeyError, IndexError, TypeError):
             pass
         return self.log, last_content
@@ -486,7 +487,7 @@ class AD1(A1):
         for msg in self.raw_log:
             # Handle user/system messages
             msg_type = getattr(msg, "type", "")
-            msg_content = getattr(msg, "content", "")
+            msg_content = extract_message_text(getattr(msg, "content", ""))
 
             if msg_type in ["human", "system"]:
                 cells.append(
@@ -940,21 +941,20 @@ ALZHEIMER'S & DEMENTIA DATA SOURCING PROTOCOL
             for s in self.app.stream(inputs, stream_mode="values", config=config):
                 t_step = time() - t
                 message = s["messages"][-1]
+                msg_text = extract_message_text(message.content)
 
-                if message.content == text_input:
+                if msg_text == text_input:
                     t = time()
                     continue
 
-                if isinstance(message.content, str):
+                if msg_text:
                     tag_positions = [
-                        pos
-                        for tag in ["<execute>", "<solution>", "<observation>"]
-                        if (pos := message.content.find(tag)) != -1
+                        pos for tag in ["<execute>", "<solution>", "<observation>"] if (pos := msg_text.find(tag)) != -1
                     ]
 
                     if tag_positions:
                         first_tag_pos = min(tag_positions)
-                        thinking = message.content[:first_tag_pos].strip()
+                        thinking = msg_text[:first_tag_pos].strip()
                         if thinking:
                             inner_history.append(
                                 ChatMessage(
@@ -965,7 +965,7 @@ ALZHEIMER'S & DEMENTIA DATA SOURCING PROTOCOL
                             )
                             yield inner_history, main_history, gr.update(), gr.update(), gr.update()
 
-                    solution_match = re.search(r"<solution>(.*?)</solution>", message.content, re.DOTALL)
+                    solution_match = re.search(r"<solution>(.*?)</solution>", msg_text, re.DOTALL)
                     if solution_match and not solution_found:
                         solution_found = True
                         solution = solution_match.group(1).strip()
@@ -979,7 +979,7 @@ ALZHEIMER'S & DEMENTIA DATA SOURCING PROTOCOL
                         self.main_history_copy += [{"role": "assistant", "content": solution}]
                         yield inner_history, main_history, gr.update(), gr.update(), gr.update()
 
-                    execute_match = re.search(r"<execute>(.*?)</execute>", message.content, re.DOTALL)
+                    execute_match = re.search(r"<execute>(.*?)</execute>", msg_text, re.DOTALL)
                     if execute_match:
                         code = execute_match.group(1).strip()
                         language = "python"
@@ -1003,7 +1003,7 @@ ALZHEIMER'S & DEMENTIA DATA SOURCING PROTOCOL
                         code_execution_messages.append(code_msg)
                         yield inner_history, main_history, gr.update(), gr.update(), gr.update()
 
-                    observation_match = re.search(r"<observation>(.*?)</observation>", message.content, re.DOTALL)
+                    observation_match = re.search(r"<observation>(.*?)</observation>", msg_text, re.DOTALL)
                     if observation_match:
                         observation = observation_match.group(1).strip()
 
@@ -1089,7 +1089,7 @@ ALZHEIMER'S & DEMENTIA DATA SOURCING PROTOCOL
 
                 t = time()
 
-            final_message = s["messages"][-1].content if s.get("messages") else ""
+            final_message = extract_message_text(s["messages"][-1].content) if s.get("messages") else ""
             if not solution_found:
                 solution_match = re.search(r"<solution>(.*?)</solution>", final_message, re.DOTALL)
                 if solution_match:
