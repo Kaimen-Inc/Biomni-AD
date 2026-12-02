@@ -37,6 +37,7 @@ dependencies:
       - mcp
       - tooluniverse
       - python-dotenv
-      - PyPDF2
+      - pypdf>=5.0,<6
+      - pypdfium2>=4.30,<5
       - pyarrow
       - fastparquet

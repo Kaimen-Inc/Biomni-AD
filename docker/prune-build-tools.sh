@@ -80,6 +80,7 @@ echo "prune-build-tools: $(( (before_kb - after_kb) / 1024 )) MB removed ($(( be
 # ---------------------------------------------------------------------------
 "$PREFIX/bin/python" - <<'PY'
 import importlib
+import importlib.metadata as metadata
 import importlib.util
 import sys
 
@@ -89,6 +90,11 @@ CANDIDATES = [
     # compiled extensions most likely to expose a broken prune
     "h5py", "pysam", "Bio", "cv2", "rdkit", "scanpy", "anndata", "pyarrow",
     "statsmodels", "numba", "llvmlite", "igraph", "cyvcf2", "pybedtools",
+    # PDF and multimodal helpers (Apache-2.0 / BSD)
+    "pypdf", "pypdfium2",
+    # multi-backend LLM SDKs and --no-deps installs
+    "langchain_openai", "langchain_anthropic", "langchain_aws",
+    "langchain_google_genai", "langchain_ollama", "tdc",
     # the app's own stack
     "chainlit", "langchain", "biomni",
 ]
@@ -108,9 +114,67 @@ for name in CANDIDATES:
     except Exception as exc:  # noqa: BLE001 - report every failure, not the first
         failed.append(f"  {name}: {type(exc).__name__}: {exc}")
 
+# Functional C-extension and conflict checks. A bare ``import rdkit`` only
+# executes pure-Python ``rdkit/__init__.py``, which passed even when
+# ``rdkit-pypi==2022.9.5`` overwrote the C++ extensions with NumPy-1.x wheels.
+if "rdkit" in checked:
+    try:
+        metadata.distribution("rdkit-pypi")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        failed.append(
+            "  rdkit: rdkit-pypi is co-installed with rdkit and overwrites site-packages/rdkit/"
+        )
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import Crippen, Descriptors, Lipinski
+        from rdkit.Chem.MolStandardize import rdMolStandardize
+
+        mol = Chem.MolFromSmiles("CC(=O)Oc1ccccc1C(=O)O")
+        if mol is None:
+            raise RuntimeError("Chem.MolFromSmiles returned None for aspirin")
+        mw = Descriptors.MolWt(mol)
+        if not (179.0 < mw < 181.0):
+            raise RuntimeError(f"unexpected MolWt for aspirin: {mw}")
+        _ = (Crippen.MolMR(mol), Lipinski.NumHDonors(mol), rdMolStandardize.Uncharger().uncharge(mol))
+    except Exception as exc:  # noqa: BLE001
+        failed.append(f"  rdkit (deep C++ check): {type(exc).__name__}: {exc}")
+
+if "pypdfium2" in checked:
+    try:
+        import pypdfium2
+
+        doc = pypdfium2.PdfDocument.new()
+        try:
+            if len(doc) != 0:
+                raise RuntimeError(f"unexpected page count for blank PDF: {len(doc)}")
+        finally:
+            doc.close()
+    except Exception as exc:  # noqa: BLE001
+        failed.append(f"  pypdfium2 (deep check): {type(exc).__name__}: {exc}")
+
+if "langchain_aws" in checked:
+    try:
+        from langchain_aws import ChatBedrock, ChatBedrockConverse  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        failed.append(f"  langchain_aws (deep check): {type(exc).__name__}: {exc}")
+
+if "langchain_google_genai" in checked:
+    try:
+        from langchain_google_genai import ChatGoogleGenerativeAI  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        failed.append(f"  langchain_google_genai (deep check): {type(exc).__name__}: {exc}")
+
+if "tdc" in checked:
+    try:
+        from tdc import Oracle  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        failed.append(f"  tdc (deep check): {type(exc).__name__}: {exc}")
+
 print(f"prune-build-tools: imported {len(checked)}, skipped {len(skipped)} not installed")
 if failed:
-    print("prune-build-tools: FAILED - these are on disk but no longer import:", file=sys.stderr)
+    print("prune-build-tools: FAILED - these are on disk but no longer import or work:", file=sys.stderr)
     print("\n".join(failed), file=sys.stderr)
     sys.exit(1)
 PY

@@ -644,3 +644,67 @@ def test_pubmed_record_details(ncbi):
     out = literature.query_pubmed("a title")
 
     assert out == "Title: A title\nAbstract: The only section.\nJournal: A journal\nYear: 2019\nPMID: 31000001"
+
+
+# ---------------------------------------------------------------------------
+# PDF extraction (pypdf primary, PyPDF2 legacy fallback, clear error if absent)
+# ---------------------------------------------------------------------------
+
+
+def _fake_pdf_response(content: bytes = b"%PDF-1.4\n%fake") -> SimpleNamespace:
+    return SimpleNamespace(
+        status_code=200,
+        headers={"Content-Type": "application/pdf"},
+        content=content,
+        text="",
+    )
+
+
+def test_extract_pdf_content_uses_pypdf_and_handles_none_pages(monkeypatch):
+    fake_pypdf = types.ModuleType("pypdf")
+
+    class _Reader:
+        def __init__(self, stream):
+            assert stream.read().startswith(b"%PDF")
+            self.pages = [
+                SimpleNamespace(extract_text=lambda: "Page one text."),
+                SimpleNamespace(extract_text=lambda: None),
+                SimpleNamespace(extract_text=lambda: "Page three text."),
+            ]
+
+    fake_pypdf.PdfReader = _Reader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdf", fake_pypdf)
+    monkeypatch.setattr(literature.requests, "get", lambda url, **kw: _fake_pdf_response())
+
+    out = literature.extract_pdf_content("https://example.org/paper.pdf")
+
+    assert out == "Page one text. Page three text."
+
+
+def test_extract_pdf_content_falls_back_to_pypdf2_when_pypdf_missing(monkeypatch):
+    fake_pypdf2 = types.ModuleType("PyPDF2")
+
+    class _LegacyReader:
+        def __init__(self, stream):
+            self.pages = [SimpleNamespace(extract_text=lambda: "Legacy reader text.")]
+
+    fake_pypdf2.PdfReader = _LegacyReader  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.setitem(sys.modules, "PyPDF2", fake_pypdf2)
+    monkeypatch.setattr(literature.requests, "get", lambda url, **kw: _fake_pdf_response())
+
+    out = literature.extract_pdf_content("https://example.org/legacy.pdf")
+
+    assert out == "Legacy reader text."
+
+
+def test_extract_pdf_content_reports_pypdf_install_hint_when_no_pdf_lib_installed(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.setitem(sys.modules, "PyPDF2", None)
+    monkeypatch.setattr(literature.requests, "get", lambda url, **kw: _fake_pdf_response())
+
+    out = literature.extract_pdf_content("https://example.org/missing.pdf")
+
+    assert "pypdf is required" in out
+    assert "pip install pypdf" in out
+    assert "PyPDF2" not in out
