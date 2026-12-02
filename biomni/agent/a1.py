@@ -39,7 +39,7 @@ from biomni.llm import SourceType, get_llm, resolve_source
 from biomni.llm_resilience import LLMUsageTracker, prepare_messages_for_cache, supports_prompt_caching
 from biomni.model.retriever import ToolRetriever
 from biomni.observability import emit_event
-from biomni.tool.availability import CLAUDE_WEB_SEARCH
+from biomni.tool.availability import CLAUDE_WEB_SEARCH, WEB_SEARCH
 from biomni.tool.support_tools import run_python_repl
 from biomni.tool.tool_registry import ToolRegistry
 from biomni.utils import (
@@ -1594,23 +1594,34 @@ For all analyses in this run:
 
         A function the model is told to prefer but cannot call is a failed step
         on nearly every question, so optional tools (Claude web search,
-        Protocols.io) are named only where this deployment advertises them
-        (see biomni/tool/availability.py).
+        keyed web search, Protocols.io) are named only where this deployment
+        advertises them (see biomni/tool/availability.py).
         """
         claude = self._advertises_tool(CLAUDE_WEB_SEARCH)
-        web_search = f"`{CLAUDE_WEB_SEARCH}()` or `search_google()`" if claude else "`search_google()`"
+        web = self._advertises_tool(WEB_SEARCH)
+        web_tools: list[str] = []
+        if claude:
+            web_tools.append(f"`{CLAUDE_WEB_SEARCH}()`")
+        if web:
+            web_tools.append("`search_web()`")
+        web_bullet = f"   - {' or '.join(web_tools)} for general web searches\n" if web_tools else ""
+
         protocol_tools = []
         if self._advertises_tool("search_protocols"):
             protocol_tools.append("search_protocols()")
-        protocol_tools.append(f"{CLAUDE_WEB_SEARCH}()" if claude else "search_google()")
+        if claude:
+            protocol_tools.append(f"{CLAUDE_WEB_SEARCH}()")
+        elif web:
+            protocol_tools.append("search_web()")
+        else:
+            protocol_tools.append("query_academic_papers()")
         protocol_tools.extend(["list_local_protocols()", "read_local_protocol()"])
         protocol_list = ", ".join(protocol_tools[:-1]) + f", and {protocol_tools[-1]}"
         return f"""
 TOOL PRIORITY - ALWAYS FOLLOW THIS ORDER:
 1. **Web & literature search first**: Before writing any analysis code, use web/literature tools to gather information:
-   - {web_search} for general web searches
-   - `query_pubmed()`, `query_arxiv()`, `query_scholar()` for scientific literature
-   - the database query tools (`query_uniprot()`, `query_ensembl()`, `query_gwas_catalog()`, ...) for structured data
+{web_bullet}   - `query_academic_papers()`, `query_pubmed()`, `query_arxiv()` for scientific literature
+   - the database query tools (`query_pathway_db()`, `query_uniprot()`, `query_ensembl()`, `query_gwas_catalog()`, ...) for structured data
 2. **Local data & built-in tools second**: Use data lake files, database tools, and domain-specific functions that are already available.
 3. **Code generation last**: Only write custom analysis code (Python/R/Bash) when the above tools cannot provide the answer directly. Keep code minimal and focused.
 

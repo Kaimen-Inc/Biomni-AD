@@ -438,12 +438,17 @@ All are optional; the defaults are what a single-user local run wants.
 | `BIOMNI_ADVERTISE_ALL_LIBRARIES` | off | Skip the check that narrows the advertised library catalogue to what is installed. Normally the agent is only told about libraries it can actually import; set this for a deployment that installs more after the image is built. |
 | `BIOMNI_SCRUB_ENV_EXTRA` / `BIOMNI_SCRUB_ENV_ALLOW` | unset | Add to, or exempt from, the credential-shaped names hidden from generated code while it runs. Both are read once at startup, so code running in the sandbox cannot re-arm them. |
 
-### Literature search
+### Literature and web search
 
 | Variable | Default | What it does |
 |---|---|---|
-| `NCBI_API_KEY` | unset | An NCBI API key for PubMed searches. NCBI takes three requests a second from an IP without one and ten with one, and the app paces its requests to match, across every chat. Like the other credentials it is hidden from generated code, and it is sent in the request body, where an error message cannot quote it. |
-| `NCBI_EMAIL` | unset | A contact address sent with each PubMed request, as NCBI's usage policy asks, so NCBI can get in touch about this deployment's traffic before blocking it. |
+| `NCBI_API_KEY` | unset | An NCBI API key for PubMed and NCBI E-utilities searches. NCBI takes three requests a second from an IP without one and ten with one, and the app paces its requests to match, across every chat. Like the other credentials it is hidden from generated code, and it is sent in the request body, where an error message cannot quote it. |
+| `NCBI_EMAIL` | unset | A contact address sent with each PubMed and NCBI E-utilities request, as NCBI's usage policy asks, so NCBI can get in touch about this deployment's traffic before blocking it. |
+| `OPENALEX_API_KEY` | unset | Optional OpenAlex API key sent in the `Authorization: Bearer` header for `query_academic_papers()` to raise the daily OpenAlex budget. |
+| `SEMANTIC_SCHOLAR_API_KEY` | unset | Optional Semantic Scholar Graph API key sent in the `x-api-key` header for `query_academic_papers()`. When set, Semantic Scholar is included alongside OpenAlex and Europe PMC by default. |
+| `BIOMNI_WEB_SEARCH_PROVIDER` | unset | Optional provider pin (`tavily`, `brave`, `exa`, `serper`, or `searxng`) for `search_web()`. When unset, the first configured backend in that order is used. |
+| `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY` / `SERPER_API_KEY` | unset | Official search API keys for `search_web()`. When none of these or `SEARXNG_URL` is set, `search_web()` is withheld from the agent catalogue so it never calls an unconfigured tool. |
+| `SEARXNG_URL` / `BIOMNI_SEARXNG_URL` / `SEARXNG_API_KEY` | unset | Base URL (and optional bearer token) for a self-hosted SearXNG instance backing `search_web()`. |
 
 ### Monitoring
 

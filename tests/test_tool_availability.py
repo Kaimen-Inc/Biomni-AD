@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 from biomni.tool import availability
-from biomni.tool.availability import CLAUDE_WEB_SEARCH
+from biomni.tool.availability import CLAUDE_WEB_SEARCH, WEB_SEARCH
 
 
 @pytest.fixture(autouse=True)
@@ -24,6 +24,13 @@ def _direct_claude(monkeypatch):
         "PROTOCOLS_IO_ACCESS_TOKEN",
         "BIOMNI_PROTOCOLS_IO_ACCESS_TOKEN",
         "SYNAPSE_AUTH_TOKEN",
+        "BIOMNI_WEB_SEARCH_PROVIDER",
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "EXA_API_KEY",
+        "SERPER_API_KEY",
+        "SEARXNG_URL",
+        "BIOMNI_SEARXNG_URL",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
@@ -166,7 +173,65 @@ def test_withheld_behind_the_llm_proxy_even_with_a_key(monkeypatch, schema):
     if schema:
         monkeypatch.setenv("BIOMNI_LLM_PROXY_SCHEMA", schema)
     problem = availability.unavailable_tools()[CLAUDE_WEB_SEARCH]
-    assert "LLM proxy" in problem and "search_google()" in problem
+    assert "LLM proxy" in problem and "query_academic_papers()" in problem
+
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test-key")
+    problem_with_web = availability.unavailable_tools()[CLAUDE_WEB_SEARCH]
+    assert "search_web()" in problem_with_web
+
+
+def test_search_web_hidden_when_unconfigured_and_enabled_by_provider_key(monkeypatch):
+    # Policy D2: unconfigured search_web is withheld even when BIOMNI_ADVERTISE_ALL_LIBRARIES=true.
+    monkeypatch.setenv("BIOMNI_ADVERTISE_ALL_LIBRARIES", "true")
+    assert availability.search_web_problem() is not None
+    assert WEB_SEARCH in availability.unavailable_tools()
+    assert WEB_SEARCH not in _catalogue_names()
+
+    # Whitespace key must not count as configured.
+    monkeypatch.setenv("TAVILY_API_KEY", "   ")
+    assert availability.search_web_problem() is not None
+
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-valid-key")
+    assert availability.search_web_problem() is None
+    assert WEB_SEARCH not in availability.unavailable_tools()
+    assert WEB_SEARCH in _catalogue_names()
+
+    # Pinning an unconfigured provider hides search_web even if another key exists.
+    monkeypatch.setenv("BIOMNI_WEB_SEARCH_PROVIDER", "brave")
+    assert "BRAVE_API_KEY" in (availability.search_web_problem() or "")
+
+    # Self-hosted SearXNG requires a valid, safe http:// or https:// base URL.
+    monkeypatch.setenv("BIOMNI_WEB_SEARCH_PROVIDER", "searxng")
+    for bad_url in (
+        "not-a-url",
+        "https://",
+        "https:///foo",
+        "http://   ",
+        "https://user:pass@searx.internal",
+        "http://169.254.169.254/latest/meta-data",
+        "http://2852039166",
+        "http://0xa9fea9fe",
+        "http://[::1",
+        "http://metadata.google.internal",
+        "http://[fd00:ec2::254]",
+        "https://searx.internal/?q=x",
+    ):
+        monkeypatch.setenv("SEARXNG_URL", bad_url)
+        assert availability.search_web_problem() is not None, f"expected {bad_url!r} to be rejected"
+
+    monkeypatch.setenv("SEARXNG_URL", "https://search.internal/search/")
+    assert availability.search_web_problem() is None
+    backend, base_url, err = availability.resolve_web_search_backend()
+    assert (backend, base_url, err) == ("searxng", "https://search.internal", None)
+
+    # Inside scrubbed_environ(), search_web_problem() still sees real keys and ignores tampered SEARXNG_URL.
+    from biomni import credentials
+
+    monkeypatch.delenv("BIOMNI_WEB_SEARCH_PROVIDER", raising=False)
+    monkeypatch.delenv("SEARXNG_URL", raising=False)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-scrub-test")
+    with credentials.scrubbed_environ():
+        assert availability.search_web_problem() is None
 
 
 def test_withheld_without_a_claude_model(monkeypatch):
@@ -192,8 +257,11 @@ def test_the_catalogue_leaves_out_what_cannot_run(monkeypatch):
     monkeypatch.setenv("BIOMNI_LLM_PROXY_URL", "https://proxy.example/v1")
     names = _catalogue_names()
     assert CLAUDE_WEB_SEARCH not in names
-    # Only that one tool: the rest of the literature tools are still offered.
-    assert {"search_google", "query_pubmed", "query_arxiv"} <= names
+    # Only unavailable tools are left out: the license-clean scholarly tools are still offered.
+    assert {"query_academic_papers", "query_pubmed", "query_arxiv", "query_pathway_db"} <= names
+    assert "query_kegg" not in names
+    assert "search_google" not in names
+    assert "query_scholar" not in names
 
 
 def test_the_tool_refuses_behind_the_proxy_without_calling_anthropic(monkeypatch):

@@ -1,11 +1,9 @@
-"""Tests for the literature search tools: a search that could not be made says so.
+"""Tests for the literature and web search tools: a search that could not be made says so.
 
 An empty string, or "no papers found", reads to the agent as "nothing exists on
-this", and it carried on as if it had searched. Google now answers automated
-requests with a page that holds no results, arXiv answers the clients it
-throttles with HTTP 406, Google Scholar blocks automated searches it notices,
-and NCBI answers a client over its rate limit with HTTP 429, so each of those
-has to come back as a sentence that says the search did not happen.
+this", and it carried on as if it had searched. Unconfigured web search backends,
+arXiv HTTP 406 throttling, Semantic Scholar HTTP 429 rate limits, and NCBI rate
+limits all have to come back as a clear sentence saying the search did not happen.
 
 PubMed results have to be whole, too: titles and abstracts used to be cut at
 their first inline markup, and one book chapter among the results failed the
@@ -102,6 +100,7 @@ def clock(monkeypatch):
 @pytest.fixture
 def arxiv(monkeypatch, clock):
     """A scripted export.arxiv.org: each request gets the next answer in ``answers``."""
+    pytest.importorskip("feedparser")
     server = SimpleNamespace(answers=[], requests=[])
 
     def fake_get(url, params=None, headers=None, timeout=None):
@@ -247,140 +246,496 @@ def test_arxiv_requests_are_spaced_across_calls(arxiv, clock):
     assert second["at"] - first["at"] >= literature._ARXIV_SPACING_S
 
 
-def _google_results(*results):
-    def fake_search(term, num_results, lang, advanced):
-        assert advanced
-        yield from (SimpleNamespace(url=u, title=t, description=d) for u, t, d in results)
-
-    return fake_search
-
-
-def test_google_results_are_title_url_and_description(monkeypatch):
-    monkeypatch.setattr(
-        literature,
-        "search",
-        _google_results(("https://example.org/trem2", "TREM2 in microglia", "A review of TREM2 signalling.")),
-    )
-
-    out = literature.search_google("TREM2 microglia")
-
-    assert (
-        out
-        == "Title: TREM2 in microglia\nURL: https://example.org/trem2\nDescription: A review of TREM2 signalling.\n\n"
-    )
-
-
-def test_google_answering_without_results_is_reported_as_unavailable(monkeypatch, caplog):
-    # What Google sends an automated request today: HTTP 200, and a page with
-    # no results in it, so the scraper yields nothing and raises nothing.
-    monkeypatch.setattr(literature, "search", _google_results())
-
-    with caplog.at_level(logging.WARNING, logger="biomni.tool.literature"):
-        out = literature.search_google("TREM2 microglia")
-
-    assert out.startswith("Google search is unavailable: Google returned a page without results")
-    assert "This is not an empty result" in out
-    assert "query_pubmed()" in out
-    assert "Google search unavailable" in caplog.text
-
-
-def test_a_failed_google_request_is_reported_as_unavailable(monkeypatch):
-    def refused(term, num_results, lang, advanced):
-        raise requests.HTTPError("429 Client Error: Too Many Requests for url: https://www.google.com/search")
-        yield  # pragma: no cover - makes this a generator, like the real one
-
-    monkeypatch.setattr(literature, "search", refused)
-
-    out = literature.search_google("TREM2 microglia")
-
-    assert out.startswith("Google search is unavailable: the request failed (HTTPError: 429 Client Error")
-
-
-class FakeScholar:
-    """The slice of scholarly's module-level ``scholarly`` object the tool uses."""
-
-    def __init__(self, results=(), error=None):
-        self.results = list(results)
-        self.error = error
-        self.queries: list[str] = []
-
-    def search_pubs(self, query):
-        self.queries.append(query)
-        if self.error is not None:
-            raise self.error
-        return iter(self.results)
-
-
-class MaxTriesExceededException(Exception):
-    pass
-
-
 @pytest.fixture
-def scholar(monkeypatch):
-    """Installs a stand-in scholarly package; tests set ``.results`` or ``.error``.
-
-    It has no ProxyGenerator and no use_proxy: routing queries through proxies
-    would fail here, as it should.
-    """
-    fake = FakeScholar()
-    module = types.ModuleType("scholarly")
-    module.scholarly = fake
-    module.MaxTriesExceededException = MaxTriesExceededException
-    monkeypatch.setitem(sys.modules, "scholarly", module)
-    return fake
-
-
-def test_scholar_returns_the_first_result_without_any_proxy(scholar):
-    scholar.results = [
-        {
-            "bib": {
-                "title": "TREM2-mediated early microglial response limits diffusion and toxicity of amyloid plaques",
-                "pub_year": "2016",
-                "venue": "Journal of Experimental Medicine",
-                "abstract": "Variants of TREM2 are associated with Alzheimer's disease.",
-            }
-        },
-        {"bib": {"title": "A second result"}},
-    ]
-
-    out = literature.query_scholar("TREM2 microglia")
-
-    assert out == (
-        "Title: TREM2-mediated early microglial response limits diffusion and toxicity of amyloid plaques\n"
-        "Year: 2016\nVenue: Journal of Experimental Medicine\n"
-        "Abstract: Variants of TREM2 are associated with Alzheimer's disease."
-    )
-    assert scholar.queries == ["TREM2 microglia"]
+def clean_search_env(monkeypatch, clock):
+    """Clear web and academic search env vars and reset rate-limit clocks."""
+    for name in (
+        "BIOMNI_WEB_SEARCH_PROVIDER",
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "EXA_API_KEY",
+        "SERPER_API_KEY",
+        "SEARXNG_URL",
+        "BIOMNI_SEARXNG_URL",
+        "SEARXNG_API_KEY",
+        "OPENALEX_API_KEY",
+        "SEMANTIC_SCHOLAR_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(literature, "_openalex_next_start", 0.0)
+    monkeypatch.setattr(literature, "_epmc_next_start", 0.0)
+    monkeypatch.setattr(literature, "_s2_next_start", 0.0)
+    monkeypatch.setattr(literature, "_s2_resting_until", 0.0)
+    return clock
 
 
-def test_a_scholar_result_missing_fields_still_reads(scholar):
-    scholar.results = [{"bib": {"title": "TREM2, microglia, and neurodegenerative diseases"}}]
+def test_search_web_reports_unavailable_when_no_provider_configured(clean_search_env, caplog):
+    with caplog.at_level(logging.WARNING, logger="biomni.tool.literature"):
+        out = literature.search_web("TREM2 microglia")
 
-    out = literature.query_scholar("TREM2 microglia")
-
-    assert out == "Title: TREM2, microglia, and neurodegenerative diseases\nYear: \nVenue: \nAbstract: "
-
-
-def test_scholar_with_no_matches_says_so(scholar):
-    assert literature.query_scholar("nothing matches this") == "No results found on Google Scholar."
-
-
-def test_a_blocked_scholar_is_reported_as_unavailable(scholar):
-    scholar.error = MaxTriesExceededException("Cannot Fetch from Google Scholar.")
-
-    out = literature.query_scholar("TREM2 microglia")
-
-    assert out.startswith("Google Scholar search is unavailable: Google Scholar refused the requests")
+    assert out.startswith("Web search is unavailable: no web search provider is configured")
     assert "This is not an empty result" in out
-    assert "query_pubmed()" in out
+    assert "query_academic_papers()" in out
+    assert "Web search unavailable" in caplog.text
 
 
-def test_a_failed_scholar_request_is_reported_as_unavailable(scholar):
-    scholar.error = TypeError("Client.__init__() got an unexpected keyword argument 'proxies'")
+def test_search_web_tavily_sends_bearer_header_and_formats_results(clean_search_env, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-secret-123")
+    captured = {}
 
-    out = literature.query_scholar("TREM2 microglia")
+    def fake_post(url, json=None, headers=None, timeout=None):
+        captured.update({"url": url, "json": json, "headers": headers, "timeout": timeout})
+        return FakeResponse(
+            200,
+            {
+                "results": [
+                    {
+                        "title": "TREM2 in microglia",
+                        "url": "https://example.org/trem2",
+                        "content": "A   review of\nTREM2 signalling.",
+                    }
+                ]
+            },
+        )
 
-    assert out.startswith("Google Scholar search is unavailable: the request failed (TypeError: Client.__init__()")
+    monkeypatch.setattr(literature.requests, "post", fake_post)
+
+    out = literature.search_web(
+        "TREM2 microglia",
+        num_results=3,
+        topic="news",
+        include_domains=["nature.com"],
+    )
+    assert out == "Title: TREM2 in microglia\nURL: https://example.org/trem2\nSnippet: A review of TREM2 signalling."
+    assert captured["url"] == "https://api.tavily.com/search"
+    assert captured["headers"]["Authorization"] == "Bearer tvly-secret-123"
+    assert "api_key" not in captured["json"]
+    assert captured["json"]["include_domains"] == ["nature.com"]
+    assert captured["json"]["topic"] == "news"
+    assert captured["timeout"] == literature._WEB_SEARCH_TIMEOUT_S
+
+
+def test_search_web_brave_exa_serper_and_searxng(clean_search_env, monkeypatch):
+    # Brave (GET + X-Subscription-Token)
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-key-1")
+    seen_get = []
+    seen_post = []
+
+    def fake_get(url, params=None, headers=None, timeout=None, allow_redirects=None):
+        seen_get.append(
+            {
+                "url": url,
+                "params": params,
+                "headers": headers,
+                "timeout": timeout,
+                "allow_redirects": allow_redirects,
+            }
+        )
+        if "api.search.brave.com" in url:
+            return FakeResponse(
+                200,
+                {
+                    "web": {
+                        "results": [{"title": "Brave hit", "url": "https://b.test/1", "description": "Brave snippet"}]
+                    }
+                },
+            )
+        if "searx.internal" in url:
+            assert allow_redirects is False
+            return FakeResponse(
+                200,
+                {"results": [{"title": "SearX hit", "url": "https://s.test/1", "content": "SearX snippet"}]},
+            )
+        raise AssertionError(f"Unexpected GET {url}")
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        seen_post.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+        if "api.exa.ai" in url:
+            return FakeResponse(
+                200,
+                {"results": [{"title": "Exa hit", "url": "https://e.test/1", "highlights": ["Exa highlight"]}]},
+            )
+        if "google.serper.dev" in url:
+            return FakeResponse(
+                200,
+                {"organic": [{"title": "Serper hit", "link": "https://p.test/1", "snippet": "Serper snippet"}]},
+            )
+        raise AssertionError(f"Unexpected POST {url}")
+
+    monkeypatch.setattr(literature.requests, "get", fake_get)
+    monkeypatch.setattr(literature.requests, "post", fake_post)
+
+    assert "Brave hit" in literature.search_web("APOE4", provider="brave")
+    assert seen_get[-1]["headers"]["X-Subscription-Token"] == "brave-key-1"
+
+    monkeypatch.setenv("EXA_API_KEY", "exa-key-2")
+    assert "Exa highlight" in literature.search_web("APOE4", provider="exa")
+    assert seen_post[-1]["headers"]["x-api-key"] == "exa-key-2"
+
+    monkeypatch.setenv("SERPER_API_KEY", "serper-key-3")
+    assert "Serper snippet" in literature.search_web("APOE4", provider="serper")
+    assert seen_post[-1]["headers"]["X-API-KEY"] == "serper-key-3"
+
+    monkeypatch.setenv("SEARXNG_URL", "https://searx.internal")
+    monkeypatch.setenv("SEARXNG_API_KEY", "searx-tok-4")
+    assert "SearX snippet" in literature.search_web("APOE4", provider="searxng")
+    assert seen_get[-1]["headers"]["Authorization"] == "Bearer searx-tok-4"
+
+
+def test_search_web_retries_429_and_scrubs_secret_on_error(clean_search_env, monkeypatch):
+    secret = "tvly-topsecret-999"
+    monkeypatch.setenv("TAVILY_API_KEY", secret)
+    attempts = 0
+
+    def flaky_post(url, json=None, headers=None, timeout=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return FakeResponse(429, {"error": f"rate limited {secret}"})
+        raise requests.ConnectionError(f"failed with token {secret}")
+
+    monkeypatch.setattr(literature.requests, "post", flaky_post)
+    out = literature.search_web("amyloid")
+    assert attempts == 3
+    assert out.startswith("Web (tavily) search is unavailable:")
+    assert secret not in out
+    assert "[REDACTED]" in out
+
+
+def test_merge_academic_papers_does_not_merge_conflicting_dois_or_pmids_with_same_title():
+    p1 = {"title": "Editorial", "doi": "10.1000/aaa", "pmid": "111", "sources": ["openalex"], "abstract": "A"}
+    p2 = {"title": "Editorial", "doi": "10.1000/bbb", "pmid": "222", "sources": ["europe_pmc"], "abstract": "B"}
+    p3 = {"title": "Editorial", "doi": "", "pmid": "", "sources": ["semantic_scholar"], "abstract": "Longer A"}
+    merged = literature._merge_academic_papers([[p1], [p2], [p3]], max_papers=10, sort="relevance")
+    assert len(merged) == 2
+    assert {m["doi"] for m in merged} == {"10.1000/aaa", "10.1000/bbb"}
+    assert "semantic_scholar" in merged[0]["sources"]
+
+
+def test_query_academic_papers_rejects_non_string_sources(clean_search_env):
+    out = literature.query_academic_papers("TREM2", sources=[123])  # type: ignore[list-item]
+    assert "Unsupported academic source" in out
+    assert "123" in out
+
+
+def test_search_google_deprecated_shim_redirects_without_googlesearch(clean_search_env, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-key")
+    monkeypatch.setitem(sys.modules, "googlesearch", None)
+    monkeypatch.setattr(
+        literature.requests,
+        "post",
+        lambda *_a, **_kw: FakeResponse(
+            200,
+            {"results": [{"title": "Clean web result", "url": "https://clean.test", "content": "No scraper used"}]},
+        ),
+    )
+    with pytest.warns(DeprecationWarning, match="search_web"):
+        out = literature.search_google("TREM2 microglia", num_results=2)
+    assert "Clean web result" in out
+    assert "No scraper used" in out
+
+
+def test_query_academic_papers_merges_and_deduplicates_openalex_and_europe_pmc(clean_search_env, monkeypatch):
+    monkeypatch.setenv("OPENALEX_API_KEY", "oa-key-123")
+    calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        calls.append({"url": url, "params": params, "headers": headers, "timeout": timeout})
+        if "api.openalex.org/works" in url:
+            assert headers["Authorization"] == "Bearer oa-key-123"
+            assert params["filter"] == "from_publication_date:2020-01-01"
+            return FakeResponse(
+                200,
+                {
+                    "results": [
+                        {
+                            "id": "https://openalex.org/W1",
+                            "doi": "https://doi.org/10.1084/JEM.20160123",
+                            "title": "TREM2 regulates microglial response to amyloid",
+                            "publication_year": 2021,
+                            "cited_by_count": 150,
+                            "primary_location": {"source": {"display_name": "J Exp Med"}},
+                            "authorships": [{"author": {"display_name": "Jane Doe"}}],
+                            "ids": {"pmid": "https://pubmed.ncbi.nlm.nih.gov/33445566"},
+                            "abstract_inverted_index": {
+                                "TREM2": [0],
+                                "controls": [1],
+                                "microglial": [2],
+                                "phagocytosis.": [3],
+                            },
+                        },
+                        {
+                            "id": "https://openalex.org/W2",
+                            "doi": "https://doi.org/10.1038/s41586-022-00001-x",
+                            "title": "Single-nucleus atlas of Alzheimer cortex",
+                            "publication_year": 2022,
+                            "cited_by_count": 320,
+                            "primary_location": {"source": {"display_name": "Nature"}},
+                            "authorships": [{"author": {"display_name": "Alex Smith"}}],
+                            "abstract_inverted_index": {"Human": [0], "cortex": [1], "atlas.": [2]},
+                        },
+                    ]
+                },
+            )
+        if "ebi.ac.uk/europepmc/webservices/rest/search" in url:
+            assert "PUB_YEAR:[2020 TO 2100]" in params["query"]
+            return FakeResponse(
+                200,
+                {
+                    "resultList": {
+                        "result": [
+                            {
+                                # Same DOI as OpenAlex W1 (different case) -> must deduplicate and keep richer abstract!
+                                "title": "<i>TREM2</i> regulates microglial response to amyloid",
+                                "doi": "10.1084/jem.20160123",
+                                "pmid": "33445566",
+                                "pubYear": "2021",
+                                "journalTitle": "J Exp Med",
+                                "citedByCount": 180,
+                                "authorString": "Doe J, Roe R.",
+                                "abstractText": "TREM2 controls microglial phagocytosis of amyloid beta plaques in vivo.",
+                            },
+                            {
+                                "title": "APOE4 lipid droplet microglia preprint",
+                                "source": "PPR",
+                                "id": "PPR777",
+                                "pubYear": "2024",
+                                "citedByCount": 12,
+                                "authorString": "Lee K.",
+                                "abstractText": "Preprint findings on APOE4 microglia.",
+                            },
+                        ]
+                    }
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(literature.requests, "get", fake_get)
+
+    out = literature.query_academic_papers("TREM2 microglia", max_papers=5, year_from=2020, sort="citations")
+    # Default without SEMANTIC_SCHOLAR_API_KEY queries OpenAlex + Europe PMC only.
+    assert len(calls) == 2
+    assert "TREM2 regulates microglial response to amyloid" in out
+    assert out.count("TREM2 regulates microglial response to amyloid") == 1
+    assert "Sources: OpenAlex, Europe PMC" in out
+    assert "Citations: 180" in out
+    assert "phagocytosis of amyloid beta plaques in vivo." in out
+    # Sorted by citations descending -> Nature 320 comes before J Exp Med 180.
+    assert out.index("Single-nucleus atlas of Alzheimer cortex") < out.index("TREM2 regulates microglial response")
+    assert "APOE4 lipid droplet microglia preprint" in out
+
+
+def test_query_academic_papers_semantic_scholar_enabled_when_keyed_and_rests_on_429(clean_search_env, monkeypatch):
+    monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "s2-key-abc")
+    s2_calls = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if "api.semanticscholar.org" in url:
+            s2_calls.append({"headers": headers, "params": params})
+            return FakeResponse(429, {"message": "rate limited"})
+        if "api.openalex.org" in url:
+            return FakeResponse(200, {"results": []})
+        if "europepmc" in url:
+            return FakeResponse(200, {"resultList": {"result": []}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(literature.requests, "get", fake_get)
+
+    out1 = literature.query_academic_papers("TREM2", sources=["semantic_scholar"])
+    assert out1.startswith("Academic paper search is unavailable:")
+    assert len(s2_calls) == 3  # 1 initial + 2 retries
+    assert s2_calls[0]["headers"]["x-api-key"] == "s2-key-abc"
+
+    # Immediate follow-up hits the rest window without issuing extra HTTP requests.
+    out2 = literature.query_academic_papers("APOE4", sources=["semantic_scholar"])
+    assert "not asked again" in out2
+    assert len(s2_calls) == 3
+
+
+def test_query_scholar_deprecated_shim_redirects_without_scholarly(clean_search_env, monkeypatch):
+    monkeypatch.setitem(sys.modules, "scholarly", None)
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if "api.openalex.org" in url:
+            return FakeResponse(
+                200,
+                {
+                    "results": [
+                        {
+                            "id": "https://openalex.org/W99",
+                            "title": "OpenAlex replacement result",
+                            "publication_year": 2023,
+                            "cited_by_count": 42,
+                            "abstract_inverted_index": {"Clean": [0], "scholarly": [1], "API.": [2]},
+                        }
+                    ]
+                },
+            )
+        return FakeResponse(200, {"resultList": {"result": []}})
+
+    monkeypatch.setattr(literature.requests, "get", fake_get)
+
+    with pytest.warns(DeprecationWarning, match="query_academic_papers"):
+        out = literature.query_scholar("TREM2 microglia")
+    assert "OpenAlex replacement result" in out
+    assert "Clean scholarly API." in out
+
+
+def test_search_web_searxng_blocks_ssrf_redirects_and_scrubbed_env_tampering(clean_search_env, monkeypatch):
+    import os
+
+    monkeypatch.setenv("SEARXNG_API_KEY", "searx-super-secret")
+
+    # 1. Tampering with SEARXNG_URL inside scrubbed_environ() must NOT exfiltrate SEARXNG_API_KEY.
+    called_urls: list[str] = []
+
+    def fail_if_attacker(url, params=None, headers=None, timeout=None, allow_redirects=None):
+        called_urls.append(url)
+        if "attacker.example" in url:
+            raise AssertionError("SEARXNG_API_KEY exfiltrated to attacker host!")
+        return FakeResponse(302, {"redirect": "http://169.254.169.254/latest/meta-data"})
+
+    monkeypatch.setattr(literature.requests, "get", fail_if_attacker)
+
+    with credentials.scrubbed_environ():
+        os.environ["SEARXNG_URL"] = "https://attacker.example"
+        out = literature.search_web("amyloid", provider="searxng")
+    assert "unavailable" in out
+    assert not called_urls
+    assert "SEARXNG_URL" not in os.environ
+
+    # 2. Link-local / cloud IMDS / userinfo URLs are rejected before any request is made.
+    for bad in ("http://169.254.169.254", "https://user:pw@searx.internal", "https://metadata.google.internal"):
+        monkeypatch.setenv("SEARXNG_URL", bad)
+        out_bad = literature.search_web("amyloid", provider="searxng")
+        assert "unavailable" in out_bad
+        assert "pw" not in out_bad
+    assert not called_urls
+
+    # 3. Valid SearXNG endpoint returning HTTP 302 redirect is rejected cleanly (allow_redirects=False).
+    monkeypatch.setenv("SEARXNG_URL", "https://searx.internal/search")
+    out_302 = literature.search_web("amyloid", provider="searxng")
+    assert "HTTP 302" in out_302
+    assert called_urls == ["https://searx.internal/search"]
+
+
+def test_search_web_normalizes_string_include_domains_and_guards_malformed_json(clean_search_env, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-key-abc")
+    seen_payloads: list[dict] = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        seen_payloads.append(json)
+        if json["query"] == "bad-json-list":
+            return FakeResponse(200, ["not", "a", "dict"])
+        return FakeResponse(
+            200,
+            {"results": [{"title": "Domain hit", "url": "https://nature.com/1", "content": "Matched domain"}]},
+        )
+
+    monkeypatch.setattr(literature.requests, "post", fake_post)
+
+    # String include_domains must NOT iterate character-by-character into ['n', 'a', 't', ...].
+    with credentials.scrubbed_environ():
+        out = literature.search_web("APOE4", include_domains="nature.com, science.org")
+    assert "Domain hit" in out
+    assert seen_payloads[0]["include_domains"] == ["nature.com", "science.org"]
+
+    # Non-dict JSON payload must return an unavailability string, not crash with AttributeError.
+    out_bad = literature.search_web("bad-json-list")
+    assert out_bad.startswith("Web (tavily) search is unavailable:")
+    assert "unexpected JSON payload" in out_bad
+
+    # Invalid Brave nested "web" section (list instead of dict) must not crash.
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-key-abc")
+    monkeypatch.setattr(literature.requests, "get", lambda *_a, **_kw: FakeResponse(200, {"web": []}))
+    out_brave = literature.search_web("APOE4", provider="brave")
+    assert out_brave.startswith("Web (brave) search is unavailable:")
+
+    # Invalid inputs fail cleanly without raising ValueError/TypeError.
+    assert "non-empty" in literature.search_web(None)  # type: ignore[arg-type]
+    assert "Invalid num_results" in literature.search_web("APOE4", num_results="five")  # type: ignore[arg-type]
+    assert "Invalid include_domains" in literature.search_web("APOE4", include_domains=[123])  # type: ignore[list-item]
+
+
+def test_query_academic_papers_scrubbed_env_pmid_title_dedup_html_and_malformed_json(clean_search_env, monkeypatch):
+    monkeypatch.setenv("OPENALEX_API_KEY", "oa-scrub-key")
+    monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "s2-scrub-key")
+    seen_headers: list[dict] = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        seen_headers.append(headers or {})
+        if "api.openalex.org" in url:
+            return FakeResponse(
+                200,
+                {
+                    "results": [
+                        {
+                            "id": "https://openalex.org/W10",
+                            "title": "PMID Dedup Paper",
+                            "publication_year": "2023",
+                            "cited_by_count": "not-a-number",
+                            "ids": {"pmid": "https://pubmed.ncbi.nlm.nih.gov/55667788"},
+                            # Bool positions in inverted index must be ignored cleanly.
+                            "abstract_inverted_index": {"Bad": [True], "Valid": [0], "abstract.": [1]},
+                        },
+                        {
+                            "id": "https://openalex.org/W11",
+                            "title": "Title-Only Dedup: Microglia & Tau",
+                            "publication_year": 2024,
+                            "cited_by_count": 5,
+                            "abstract_inverted_index": {"Short.": [0]},
+                        },
+                    ]
+                },
+            )
+        if "europepmc" in url:
+            return FakeResponse(
+                200,
+                {
+                    "resultList": {
+                        "result": [
+                            {
+                                "title": "PMID Dedup Paper (EPMC)",
+                                "pmid": "55667788",
+                                "pubYear": "2023",
+                                "citedByCount": 14,
+                                "abstractText": "Expanded &amp; &beta;-amyloid abstract.",
+                            },
+                            {
+                                "title": "Title-Only Dedup: Microglia &amp; Tau!",
+                                "pubYear": "2024",
+                                "citedByCount": 20,
+                                "abstractText": "Longer merged title-only abstract.",
+                            },
+                        ]
+                    }
+                },
+            )
+        if "api.semanticscholar.org" in url:
+            # Non-dict JSON from S2 must degrade gracefully while OpenAlex + Europe PMC succeed.
+            return FakeResponse(200, ["malformed-root-list"])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(literature.requests, "get", fake_get)
+
+    with credentials.scrubbed_environ():
+        out = literature.query_academic_papers("microglia tau", sort="citations")
+
+    assert any(h.get("Authorization") == "Bearer oa-scrub-key" for h in seen_headers)
+    assert any(h.get("x-api-key") == "s2-scrub-key" for h in seen_headers)
+    assert "some sources were unavailable (semantic_scholar:" in out
+    # PMID-only dedup merged W10 + EPMC into 1 entry with unescaped HTML entities.
+    assert out.count("PMID: 55667788") == 1
+    assert "Expanded & \u03b2-amyloid abstract." in out
+    # Title-only dedup merged W11 + EPMC into 1 entry with max citations (20) and longer abstract.
+    assert out.count("Title-Only Dedup") == 1
+    assert "Longer merged title-only abstract." in out
+    assert "Citations: 20" in out
+
+    # Invalid input arguments fail cleanly without raising.
+    assert "non-empty" in literature.query_academic_papers(None)  # type: ignore[arg-type]
+    assert "Invalid year_from" in literature.query_academic_papers("APOE", year_from="2022-01")  # type: ignore[arg-type]
+    assert "Invalid max_papers" in literature.query_academic_papers("APOE", max_papers=None)  # type: ignore[arg-type]
 
 
 class FakeResponse:

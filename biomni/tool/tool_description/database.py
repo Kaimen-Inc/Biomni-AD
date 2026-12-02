@@ -106,14 +106,41 @@ description = [
         ],
     },
     {
-        "description": "Take a natural language prompt and convert it to a structured KEGG API query.",
-        "name": "query_kegg",
+        "description": "Query license-clean pathway and Gene Ontology databases (Reactome CC0, WikiPathways CC0, and EBI QuickGO CC BY 4.0) by pathway name, gene symbol, biological process, or identifier.",
+        "name": "query_pathway_db",
         "optional_parameters": [
-            {"name": "endpoint", "type": "str", "description": "Direct KEGG endpoint to query", "default": None},
-            {"name": "verbose", "type": "bool", "description": "Return detailed results", "default": True},
+            {
+                "name": "species",
+                "type": "str",
+                "description": "Organism scientific name for Reactome and WikiPathways filtering (default: 'Homo sapiens')",
+                "default": "Homo sapiens",
+            },
+            {
+                "name": "sources",
+                "type": "List[str]",
+                "description": "Subset of ['reactome', 'wikipathways', 'quickgo'] to query (default: all three)",
+                "default": None,
+            },
+            {
+                "name": "max_results",
+                "type": "int",
+                "description": "Maximum pathways or GO terms returned per source (default: 10)",
+                "default": 10,
+            },
+            {
+                "name": "include_genes",
+                "type": "bool",
+                "description": "Whether to include participating gene symbols for Reactome (top 3 hits) and WikiPathways hits",
+                "default": False,
+            },
         ],
         "required_parameters": [
-            {"name": "prompt", "type": "str", "description": "Natural language query about KEGG data", "default": None}
+            {
+                "name": "query",
+                "type": "str",
+                "description": "Pathway name, biological process, gene symbol, or ID (e.g., 'microglial activation', 'APOE', 'R-HSA-70171', 'WP534', 'GO:0006096')",
+                "default": None,
+            }
         ],
     },
     {

@@ -41,7 +41,7 @@ PLANNING_SYSTEM_PROMPT = (
     "Given the user's research question, write a concise numbered plan "
     "of 3 to 7 steps describing exactly how you will solve it. "
     "IMPORTANT: Always prefer this tool order in your plan: "
-    "(1) web/literature search tools first (search_google, query_pubmed, query_arxiv, query_scholar), "
+    "(1) web/literature search tools first (query_academic_papers, query_pubmed, query_arxiv, and search_web when available), "
     "(2) local data and database query tools second, "
     "(3) custom code generation only as a last resort. "
     "Mention specific tools, databases, or analyses you will use. "

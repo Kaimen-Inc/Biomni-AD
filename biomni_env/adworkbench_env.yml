@@ -323,7 +323,6 @@ dependencies:
       - et-xmlfile==2.0.0
       - etils==1.13.0
       - faiss-cpu==1.11.0.post1
-      - fake-useragent==2.2.0
       # removed: fanc (Hi-C, was already commented out in fixed_env)
       - fast-array-utils==1.2.1
       - fastapi==0.116.1
@@ -343,7 +342,6 @@ dependencies:
       - formulaic==1.2.0
       - formulaic-contrasts==1.0.0
       - fqdn==1.5.1
-      - free-proxy==1.1.3
       - frozendict==2.4.6
       - frozenlist==1.7.0
       - fsspec==2025.7.0
@@ -356,7 +354,6 @@ dependencies:
       - google-api-core==2.25.1
       - google-auth==2.40.3
       - googleapis-common-protos==1.70.0
-      - googlesearch-python==1.3.0
       # removed: gradio, gradio-client (using chainlit)
       - graphql-core==3.2.6
       - greenlet==3.2.3
@@ -569,7 +566,6 @@ dependencies:
       # removed: safehttpx (gradio dep)
       - safetensors==0.5.3
       - scanpy==1.11.4
-      - scholarly==1.7.11
       - scikit-base==0.12.4
       - scikit-bio==0.7.0
       - scikit-image==0.25.2
@@ -581,7 +577,6 @@ dependencies:
       - scvelo==0.3.3
       - sdjson==0.5.0
       - seaborn==0.13.2
-      - selenium==4.34.2
       - semantic-version==2.10.0
       - semver==3.0.4
       - session-info==1.0.1
@@ -656,19 +651,5 @@ dependencies:
       - zict==3.0.0
       - zstandard==0.23.0
       - chainlit==2.11.1
-      - mi-googlesearch-python==1.3.0.post1
-      - alabaster==1.0.0
-      - imagesize==1.4.1
-      - roman-numerals-py==3.1.0
-      - snowballstemmer==3.0.1
-      - sphinx==8.2.3
-      - sphinx-rtd-theme==3.0.2
-      - sphinxcontrib-applehelp==2.0.0
-      - sphinxcontrib-devhelp==2.0.0
-      - sphinxcontrib-htmlhelp==2.1.0
-      - sphinxcontrib-jquery==4.1
-      - sphinxcontrib-jsmath==1.0.1
-      - sphinxcontrib-qthelp==2.0.0
-      - sphinxcontrib-serializinghtml==2.0.0
       - harmonypy==2.0.0
       - opencv-python-headless==4.12.0.88

@@ -56,7 +56,13 @@ def test_every_function_the_prompt_names_exists():
 
 def test_the_claude_web_search_is_named_only_when_advertised():
     catalogue = _full_catalogue()
-    assert "advanced_web_search_claude()" in _StubAgent(catalogue)._tool_priority_instructions()
+    full_text = _StubAgent(catalogue)._tool_priority_instructions()
+    assert "advanced_web_search_claude()" in full_text
+    assert "search_web()" in full_text
+    assert "query_academic_papers()" in full_text
+    assert "query_pathway_db()" in full_text
+    for deprecated in ("search_google", "query_scholar", "query_kegg"):
+        assert deprecated not in full_text
 
     withheld = {
         module: [api for api in apis if api["name"] != "advanced_web_search_claude"]
@@ -64,7 +70,21 @@ def test_the_claude_web_search_is_named_only_when_advertised():
     }
     text = _StubAgent(withheld)._tool_priority_instructions()
     assert "advanced_web_search_claude" not in text
-    assert "search_google()" in text
+    assert "search_web()" in text
+
+
+def test_search_web_is_named_only_when_advertised():
+    catalogue = _full_catalogue()
+    withheld = {
+        module: [api for api in apis if api["name"] not in {"advanced_web_search_claude", "search_web"}]
+        for module, apis in catalogue.items()
+    }
+    text = _StubAgent(withheld)._tool_priority_instructions()
+    assert "advanced_web_search_claude" not in text
+    assert "search_web" not in text
+    assert "query_academic_papers()" in text
+    assert "query_pubmed()" in text
+    assert "query_arxiv()" in text
 
 
 def test_search_protocols_is_named_only_when_advertised():

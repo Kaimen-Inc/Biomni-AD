@@ -79,3 +79,17 @@ def test_adworkbench_env_ships_multibackend_llm_sdks() -> None:
         "langchain-ollama",
     ):
         assert expected in pkgs, f"missing {expected} in adworkbench_env.yml"
+
+
+@pytest.mark.parametrize("manifest", ["adworkbench_env.yml", "fixed_env.yml", "bio_env.yml", "environment.yml"])
+def test_tos_restricted_scraper_packages_are_excluded(manifest: str) -> None:
+    pkgs = {_normalize_pkg(s) for s in _load_pip_specs(manifest)}
+    for banned in (
+        "googlesearch-python",
+        "mi-googlesearch-python",
+        "scholarly",
+        "free-proxy",
+        "fake-useragent",
+        "selenium",
+    ):
+        assert banned not in pkgs, f"{manifest} must not ship ToS-restricted scraper package {banned}"

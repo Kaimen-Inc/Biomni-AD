@@ -167,28 +167,29 @@ An egress allowlist therefore limits which questions can be answered, and a ques
 
 | Tool | Searches | Host |
 |---|---|---|
-| `search_google` | the web, read from Google's results page | `www.google.com` |
+| `search_web` | the web, via a configured official API (hidden when no backend is configured) | `api.tavily.com`, `api.search.brave.com`, `api.exa.ai`, `google.serper.dev`, or your `SEARXNG_URL` |
+| `query_academic_papers` | open scholarly literature (OpenAlex CC0, Europe PMC including bioRxiv/medRxiv, optional Semantic Scholar) | `api.openalex.org`, `www.ebi.ac.uk`, `api.semanticscholar.org` |
 | `query_pubmed` | PubMed, through NCBI's E-utilities API | `eutils.ncbi.nlm.nih.gov` |
 | `query_arxiv` | arXiv, through its API | `export.arxiv.org` |
-| `query_scholar` | Google Scholar, read from its results page | `scholar.google.com` |
+| `query_pathway_db` | open-licensed biological pathways and GO terms (Reactome CC0, WikiPathways CC0, QuickGO CC BY 4.0) | `reactome.org`, `www.wikipathways.org`, `www.ebi.ac.uk` |
 
 A search that cannot be made says so instead of coming back empty.
-The agent reads, for example, "Google search is unavailable", the reason, and which tools to use instead.
+The agent reads, for example, "Academic paper search is unavailable", the reason, and which tools to use instead.
 The app also logs a warning naming the service and the reason:
 
 ```bash
 kubectl logs deploy/biomni-ad | grep "search unavailable"
 ```
 
-Two refusals are expected:
+Two operational behaviors are expected:
 
-- Google answers automated searches with a page that holds no results, so `search_google` reports itself unavailable on every call.
+- When no web search provider key (`TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `SERPER_API_KEY`) or `SEARXNG_URL` is configured, `search_web` is hidden from the agent catalogue altogether, and legacy calls to `search_google()` report web search unavailable.
 - arXiv throttles a client that sends it many requests, answering HTTP 406 until it lets up.
   The app keeps to arXiv's limit of one request every three seconds across all chats.
   It retries a throttled or failed request for about half a minute, and if arXiv still refuses, leaves it alone for two minutes.
 
 PubMed searches keep to NCBI's limit of three requests a second, and retry when NCBI is busy.
-Set `NCBI_API_KEY` to raise the limit to ten, and `NCBI_EMAIL` to give NCBI a contact address for this deployment (see [configuration.md](configuration.md#literature-search)).
+Set `NCBI_API_KEY` to raise the limit to ten, and `NCBI_EMAIL` to give NCBI a contact address for this deployment (see [configuration.md](configuration.md#literature-and-web-search)).
 
 ## Storage
 
@@ -416,7 +417,7 @@ After deploying, sign in through the platform and check, in order:
 | "Logout" is still in the avatar menu with `BIOMNI_HIDE_LOGOUT=true` | The setting did not reach the pod (the startup `ui_flags` line says), the browser kept the old stylesheet (reload without the cache), or a Chainlit upgrade changed the menu's markup | Fix the setting, or update the selectors in `public/biomni-hide-logout.css` against the new Chainlit |
 | A red "Could not reach the server" appears for a while after choosing large folders or starting a run, then goes away | An older build listed the workspace on the thread that serves the page, so for as long as that took (a minute or more on a large share) the browser could not get an answer and gave up | Update. This build reads the workspace in worker threads and shows "Getting your chat ready", "Reading the folders you selected" or "Getting your workspace ready for this run" while it works. See [Large workspaces](#large-workspaces) |
 | The chat says "Getting your workspace ready for this run" for minutes before the analysis starts | The workspace holds a great many folders, and listing each one is a network round trip | Nothing is broken. Move archives and unused datasets out of the workspace to shorten it |
-| The agent reports "Google search is unavailable", "arXiv search is unavailable" or "Google Scholar search is unavailable" | Google refuses automated searches; arXiv is throttling the app; Google Scholar blocked it | Nothing to fix in the deployment: the agent searches with the other tools. See [Web and literature search](#web-and-literature-search) |
+| The agent reports "Web search is unavailable", "Academic paper search is unavailable", or "arXiv search is unavailable" | No official web search backend is configured, an upstream scholarly API had a transient outage, or arXiv is throttling the app | Configure a web search provider key (see [configuration.md](configuration.md#literature-and-web-search)) if web search is desired; otherwise the agent searches with the remaining scholarly tools. See [Web and literature search](#web-and-literature-search) |
 | "The language model usage limit has been reached (HTTP 429)" | The platform's per-user or per-workspace limit | Wait, or raise the limit in the proxy |
 | An HTTP 401, 403 or 404 from "the platform's LLM proxy" | The token, the workspace's access to the model, or the model name | `BIOMNI_LLM_PROXY_API_KEY`, the proxy's policy, or `BIOMNI_LLM` |
 | `/readyz` returns 503 | See `checks` in the response body | Usually the workspace mount, `BIOMNI_LLM_PROXY_API_KEY`, or `BIOMNI_TRUST_AUTH_HEADERS` |
