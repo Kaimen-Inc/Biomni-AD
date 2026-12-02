@@ -40,7 +40,7 @@ Upstream = "https://github.com/snap-stanford/biomni"
 # 0.3.1 is the first to build its client from _client_params, which is where the
 # LLM proxy's bearer token replaces the API key header (biomni/llm.py).
 anthropic = ["langchain-anthropic>=0.3.1,<0.4"]
-bedrock = ["langchain-aws>=0.2,<0.4"]
+bedrock = ["langchain-aws>=0.2.16,<0.4"]
 gemini = ["langchain-google-genai>=2.1,<3"]
 ollama = ["langchain-ollama>=0.2,<0.4"]
 # License-clean PDF text extraction and page rendering (BSD-3-Clause + Apache-2.0 + HPND).
@@ -58,7 +58,7 @@ chainlit = ["chainlit==2.11.1", "sqlalchemy[asyncio]>=2.0.28,<3", "aiosqlite>=0.
 # Convenience meta-extra
 all = [
     "langchain-anthropic>=0.3.1,<0.4",
-    "langchain-aws>=0.2,<0.4",
+    "langchain-aws>=0.2.16,<0.4",
     "langchain-google-genai>=2.1,<3",
     "langchain-ollama>=0.2,<0.4",
     "Pillow>=10.0,<12",

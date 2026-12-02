@@ -383,20 +383,21 @@ def test_diff_usage_summary_computes_per_run_delta():
     }
     after = {
         "calls": 5,
-        "input_tokens": 100,
+        # Total input tokens grew by 400 (300 cache_read + 100 fresh/creation).
+        "input_tokens": 500,
         "output_tokens": 90,
         "cache_read_tokens": 300,
         "cache_creation_tokens": 10,
-        "total_tokens": 490,
-        "cache_hit_ratio": 0.5,
+        "total_tokens": 590,
+        "cache_hit_ratio": 0.6,
     }
     delta = obs.diff_usage_summary(before, after)
     assert delta["calls"] == 3
-    assert delta["input_tokens"] == 0
+    assert delta["input_tokens"] == 400
     assert delta["output_tokens"] == 40
     assert delta["cache_read_tokens"] == 300
-    # ratio recomputed from delta: 300 / (300 + 0) == 1.0
-    assert delta["cache_hit_ratio"] == 1.0
+    # ratio recomputed from delta: 300 cached / 400 total input == 0.75
+    assert delta["cache_hit_ratio"] == 0.75
 
 
 def test_log_llm_usage_emits_event_with_summary_fields():

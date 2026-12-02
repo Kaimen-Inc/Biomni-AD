@@ -14,7 +14,10 @@ import requests
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from biomni import credentials
-from biomni.llm import get_llm
+from biomni.llm import ALLOWED_SOURCES, get_llm, resolve_source
+from biomni.llm_resilience import extract_usage, prepare_messages_for_cache
+from biomni.message_utils import extract_message_text
+from biomni.observability import emit_event
 from biomni.utils import parse_hpo_obo
 
 
@@ -55,9 +58,11 @@ def _query_llm_for_api(prompt, schema, system_template):
 
     """
     # Use global config for model and api_key
+    cfg = None
     try:
         from biomni.config import default_config
 
+        cfg = default_config
         model = default_config.llm
         api_key = default_config.api_key
     except ImportError:
@@ -73,22 +78,57 @@ def _query_llm_for_api(prompt, schema, system_template):
             system_prompt = system_template
 
         # Get LLM instance using the unified interface with config
-        try:
-            from biomni.config import default_config
-
-            llm = get_llm(model=model, temperature=0.0, api_key=api_key, config=default_config)
-        except ImportError:
+        if cfg is not None:
+            llm = get_llm(model=model, temperature=0.0, api_key=api_key, config=cfg)
+        else:
             llm = get_llm(model=model, temperature=0.0, api_key=api_key or "EMPTY")
 
-        # Compose messages
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=prompt),
-        ]
+        raw_cfg_source = getattr(cfg, "source", None)
+        cfg_source = raw_cfg_source if raw_cfg_source in ALLOWED_SOURCES else None
+        resolved_source = None
+        try:
+            resolved_source = resolve_source(
+                model=model,
+                source=cfg_source,
+                base_url=getattr(cfg, "base_url", None),
+            )
+        except ValueError:
+            resolved_source = None
+
+        cache_enabled = bool(getattr(cfg, "enable_prompt_caching", True))
+
+        # Compose messages and mark the static API schema SystemMessage for caching.
+        messages = prepare_messages_for_cache(
+            [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=prompt),
+            ],
+            resolved_source,
+            model=model,
+            enabled=cache_enabled,
+            rolling_prefix=False,
+        )
 
         # Query the LLM
+        started = time.monotonic()
         response = llm.invoke(messages)
-        llm_text = response.content.strip()
+        try:
+            usage = extract_usage(response)
+            emit_event(
+                "llm_call",
+                status="ok",
+                role="database_api",
+                model=model,
+                source=resolved_source,
+                latency_ms=round((time.monotonic() - started) * 1000, 1),
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_creation_tokens=usage.cache_creation_tokens,
+            )
+        except Exception:
+            pass
+        llm_text = extract_message_text(getattr(response, "content", response)).strip()
 
         # Find JSON boundaries (in case LLM adds explanations)
         json_start = llm_text.find("{")

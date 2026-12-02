@@ -252,23 +252,33 @@ class A1:
         # Resolve the source string once so per-call resilience helpers
         # (prompt caching, telemetry) can dispatch without re-running the
         # auto-detection heuristics.
+        from biomni.llm import ALLOWED_SOURCES
+
+        valid_source: SourceType | None = source if source in ALLOWED_SOURCES else None
         try:
             self._llm_source = resolve_source(
                 model=llm or default_config.llm,
-                source=source,
+                source=valid_source,
                 base_url=base_url,
             )
         except ValueError:
             # If detection fails, leave caching disabled rather than crash;
             # get_llm() above would already have raised on a truly bad config.
             self._llm_source = None
-        self._llm_prompt_caching = bool(
-            getattr(default_config, "enable_prompt_caching", False) and supports_prompt_caching(self._llm_source)
-        )
-        # Resolved model name for per-call telemetry (provider objects expose it
-        # under different attributes; fall back to the configured/auto name).
+        # Resolved model name for per-call telemetry and model-aware caching
+        # (e.g., Bedrock Claude or proxy auto-schema). Provider objects expose
+        # it under different attributes (ChatBedrock uses model_id); fall back
+        # to the configured/auto name.
         self._llm_model_name = (
-            getattr(self.llm, "model", None) or getattr(self.llm, "model_name", None) or llm or default_config.llm
+            getattr(self.llm, "model", None)
+            or getattr(self.llm, "model_name", None)
+            or getattr(self.llm, "model_id", None)
+            or llm
+            or default_config.llm
+        )
+        self._llm_prompt_caching = bool(
+            getattr(default_config, "enable_prompt_caching", False)
+            and supports_prompt_caching(self._llm_source, model=self._llm_model_name)
         )
         self.usage_tracker = LLMUsageTracker()
         # Per-run telemetry state (reset by ``_begin_run``): the ReAct turn
@@ -276,6 +286,7 @@ class A1:
         self._react_step = 0
         self._run_started_monotonic: float | None = None
         self._run_deadline: float | None = None
+        self._network_limited_notice_sent = False
         self.module2api = module2api
         self.use_tool_retriever = use_tool_retriever
 
@@ -296,14 +307,22 @@ class A1:
         self.timeout_seconds = timeout_seconds  # 10 minutes default timeout
         self.configure()
 
-    def _invoke_llm(self, messages: list[BaseMessage], *, cache_system: bool = True) -> BaseMessage:
-        """Invoke ``self.llm`` with prompt-cache annotation and usage tracking.
+    def _invoke_llm(
+        self,
+        messages: list[BaseMessage],
+        *,
+        cache_system: bool = True,
+        rolling_prefix: bool = True,
+        role: str | None = None,
+    ) -> BaseMessage:
+        """Invoke ``self.llm`` with rolling prompt-cache annotation and usage tracking.
 
-        Centralizes two cross-cutting concerns so the ReAct nodes don't have
-        to repeat them:
+        Centralizes two cross-cutting concerns so the ReAct nodes and UI
+        helpers (planning, triage) don't have to repeat them:
 
-        * Optionally mark the system message with ``cache_control`` so
-          Anthropic bills subsequent turns at the cache-read rate.
+        * Optionally mark the system message (BP1) and rolling conversation
+          tail (BP2) with ``cache_control`` so Anthropic/Bedrock/proxy calls
+          bill repeated prefixes at the cache-read rate.
         * Record token usage on every response into ``self.usage_tracker``.
         * Emit a per-call ``llm_call`` telemetry event (latency, outcome,
           finish reason, token usage) so a slow or failing provider call can be
@@ -314,7 +333,13 @@ class A1:
         system prompts (caching wastes a write there).
         """
         prepared = (
-            prepare_messages_for_cache(messages, self._llm_source, enabled=self._llm_prompt_caching)
+            prepare_messages_for_cache(
+                messages,
+                self._llm_source,
+                model=getattr(self, "_llm_model_name", None),
+                enabled=self._llm_prompt_caching,
+                rolling_prefix=rolling_prefix,
+            )
             if cache_system
             else messages
         )
@@ -325,7 +350,13 @@ class A1:
             # The provider SDK has already exhausted its retries (429/5xx) by the
             # time this raises; record the failed call before propagating so the
             # outage is visible in telemetry, not just the surfaced traceback.
-            self._emit_llm_call(None, time.monotonic() - started, status="error", error_type=type(exc).__name__)
+            self._emit_llm_call(
+                None,
+                time.monotonic() - started,
+                status="error",
+                error_type=type(exc).__name__,
+                role=role,
+            )
             raise
         usage = None
         try:
@@ -333,7 +364,7 @@ class A1:
         except Exception:
             # Telemetry is best-effort - never let it break a run.
             logger.debug("usage tracking failed", exc_info=True)
-        self._emit_llm_call(response, time.monotonic() - started, status="ok", usage=usage)
+        self._emit_llm_call(response, time.monotonic() - started, status="ok", usage=usage, role=role)
         return response
 
     @staticmethod
@@ -392,7 +423,11 @@ class A1:
         """Whether this agent's primary chat model accepts native image_url blocks."""
         model_name = getattr(self, "_llm_model_name", None)
         if not model_name and hasattr(self, "llm"):
-            model_name = getattr(self.llm, "model_name", None) or getattr(self.llm, "model", None)
+            model_name = (
+                getattr(self.llm, "model_name", None)
+                or getattr(self.llm, "model", None)
+                or getattr(self.llm, "model_id", None)
+            )
         return model_supports_vision(model_name, getattr(self, "_llm_source", None))
 
     def _get_vision_llm(self):
@@ -511,6 +546,14 @@ class A1:
                         "image_url": {"url": item["data_url"], "detail": item.get("detail", "auto")},
                     }
                 )
+            # Trailing text block ensures Anthropic/Bedrock BP2 cache_control placed
+            # on the last text block covers the image tokens above as well.
+            blocks.append(
+                {
+                    "type": "text",
+                    "text": "Inspect the attached visual(s) above before deciding your next step.",
+                }
+            )
             return HumanMessage(content=blocks)
 
         labels = ", ".join(str(item.get("label", "image")) for item in pending_media)
@@ -543,6 +586,7 @@ class A1:
         vision_model_name = (
             getattr(vision_llm, "model", None)
             or getattr(vision_llm, "model_name", None)
+            or getattr(vision_llm, "model_id", None)
             or (credentials.getenv("BIOMNI_VISION_LLM") or "").strip()
             or "vision"
         )
@@ -599,6 +643,16 @@ class A1:
         self._run_started_monotonic = time.monotonic()
         budget = getattr(default_config, "run_timeout_seconds", None)
         self._run_deadline = (self._run_started_monotonic + budget) if budget else None
+        self._network_limited_notice_sent = False
+        # If an earlier run tripped network-limited mode mid-run (leaving its
+        # SystemMessage untouched for cache stability), embed the policy cleanly
+        # before Turn 1 of this new run even when tool retrieval is disabled.
+        if (
+            getattr(self, "network_limited_mode", False)
+            and getattr(self, "system_prompt", None)
+            and "### NETWORK_LIMITED_MODE_START" not in self.system_prompt
+        ):
+            self._enforce_network_limited_policy()
 
     def _run_elapsed_ms(self) -> float | None:
         """Milliseconds since the current run started, or None if not in a run."""
@@ -713,26 +767,42 @@ For all analyses in this run:
 
         policy_block = self._build_network_limited_instruction()
         self.system_prompt = re.sub(
-            r"### NETWORK_LIMITED_MODE_START.*?### NETWORK_LIMITED_MODE_END\\n?",
+            r"### NETWORK_LIMITED_MODE_START.*?### NETWORK_LIMITED_MODE_END\n?",
             "",
             self.system_prompt,
             flags=re.DOTALL,
         ).strip()
         self.system_prompt = f"{policy_block}\n\n{self.system_prompt}"
 
-    def _enable_network_limited_mode(self, trigger: str | None = None) -> None:
-        """Enable network-limited mode and update system prompt accordingly."""
-        if not self.auto_network_limited_mode:
-            return
+    def _enable_network_limited_mode(self, trigger: str | None = None, *, mid_run: bool = False) -> str | None:
+        """Enable network-limited mode while keeping ``SystemMessage`` immutable mid-run.
 
-        if trigger:
+        When ``mid_run=True`` (triggered from the ReAct ``execute`` node), the
+        system prompt is deliberately left untouched so Anthropic/OpenAI/Bedrock
+        prefix caches stay byte-identical across turns; instead, the policy
+        block is returned once per run so ``execute`` appends it to the current
+        turn's observation ``HumanMessage``. Subsequent runs embed the policy
+        in ``self.system_prompt`` before Turn 1 via ``_enforce_network_limited_policy``.
+        """
+        if not self.auto_network_limited_mode:
+            return None
+
+        if trigger and not self.network_limited_mode_trigger:
             self.network_limited_mode_trigger = trigger[:300]
 
         if not self.network_limited_mode:
             print("⚠️ Network/API failures detected. Switching to network-limited local-first mode.")
 
         self.network_limited_mode = True
+        if mid_run:
+            already_in_system = "### NETWORK_LIMITED_MODE_START" in (getattr(self, "system_prompt", "") or "")
+            if not already_in_system and not getattr(self, "_network_limited_notice_sent", False):
+                self._network_limited_notice_sent = True
+                return self._build_network_limited_instruction()
+            return None
+
         self._enforce_network_limited_policy()
+        return None
 
     def _is_network_or_api_failure(self, text: str) -> bool:
         """Detect common network/API failure signatures in execution output."""
@@ -2572,8 +2642,9 @@ Each library is listed with its description to help you understand its functiona
 
                 pending_media = consume_pending_media() if language == "python" else []
 
+                network_limited_notice = None
                 if self._is_network_or_api_failure(str(result)):
-                    self._enable_network_limited_mode(str(result))
+                    network_limited_notice = self._enable_network_limited_mode(str(result), mid_run=True)
 
                 # Store the execution result with metadata
                 execution_entry = {
@@ -2594,6 +2665,8 @@ Each library is listed with its description to help you understand its functiona
                     "(unchecked), continue to the next step using <execute>. "
                     "Only use <solution> when ALL steps are [✓] completed."
                 )
+                if network_limited_notice:
+                    continuation = f"{continuation}\n\n{network_limited_notice}"
                 state["messages"].append(self._build_multimodal_observation(continuation, pending_media))
                 if pending_media:
                     self._prune_old_multimodal_images(state["messages"])
@@ -2636,7 +2709,10 @@ Each library is listed with its description to help you understand its functiona
                 Think hard what are missing to solve the task.
                 No question asked, just feedbacks.
                 """
-                feedback = self._invoke_llm(messages + [HumanMessage(content=feedback_prompt)])
+                # cache_system=False: one-shot critic feedback prompt without a
+                # SystemMessage would otherwise pay a 1.25x BP2 cache-write
+                # surcharge for a turn that is never resent verbatim.
+                feedback = self._invoke_llm(messages + [HumanMessage(content=feedback_prompt)], cache_system=False)
 
                 # Add feedback as a new message
                 feedback_text = extract_message_text(getattr(feedback, "content", feedback))
@@ -2742,8 +2818,16 @@ Each library is listed with its description to help you understand its functiona
             "know_how": know_how_summaries,
         }
 
-        # Use prompt-based retrieval with the agent's LLM
-        selected_resources = self.retriever.prompt_based_retrieval(prompt, resources, llm=self.llm)
+        # Use prompt-based retrieval with the agent's LLM (with BP1 caching + usage tracking)
+        selected_resources = self.retriever.prompt_based_retrieval(
+            prompt,
+            resources,
+            llm=self.llm,
+            source=getattr(self, "_llm_source", None),
+            model=getattr(self, "_llm_model_name", None),
+            enable_prompt_caching=getattr(self, "_llm_prompt_caching", None),
+            usage_tracker=getattr(self, "usage_tracker", None),
+        )
 
         if self.network_limited_mode:
             selected_resources["tools"] = self._prioritize_local_tools(selected_resources["tools"])

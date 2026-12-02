@@ -1,7 +1,10 @@
 import contextlib
 import re
+from typing import Any
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from biomni.llm_resilience import prepare_messages_for_cache
 
 
 class ToolRetriever:
@@ -10,25 +13,43 @@ class ToolRetriever:
     def __init__(self):
         self._cache = {}
 
-    def prompt_based_retrieval(self, query: str, resources: dict, llm=None) -> dict:
+    def prompt_based_retrieval(
+        self,
+        query: str,
+        resources: dict,
+        llm=None,
+        *,
+        source: str | None = None,
+        model: str | None = None,
+        enable_prompt_caching: bool | None = None,
+        usage_tracker: Any = None,
+    ) -> dict:
         """Use a prompt-based approach to retrieve the most relevant resources for a query.
+
+        Splits the large, static resource catalog (tools, data lake, libraries,
+        know-how, response format, and guidelines) into a ``SystemMessage`` and
+        places only the dynamic ``USER QUERY`` in the ``HumanMessage`` so prompt
+        caches (Anthropic/Bedrock BP1 and OpenAI/Gemini automatic prefix caches)
+        hit across queries sharing the same resource catalog.
 
         Args:
             query: The user's query
             resources: A dictionary with keys 'tools', 'data_lake', 'libraries', and 'know_how',
                       each containing a list of available resources
             llm: Optional LLM instance to use for retrieval (if None, will create a new one)
+            source: Optional resolved provider source (used for prompt caching)
+            model: Optional model name (used for Bedrock/proxy prompt caching)
+            enable_prompt_caching: Override prompt caching toggle (defaults to config)
+            usage_tracker: Optional LLMUsageTracker to record retrieval token usage
 
         Returns:
             A dictionary with the same keys, but containing only the most relevant resources
 
         """
-        # Build prompt sections for available resources
-        prompt_sections = []
-        prompt_sections.append(f"""
-You are an expert biomedical research assistant. Your task is to select the relevant resources to help answer a user's query.
-
-USER QUERY: {query}
+        # Keep the static catalog and instructions in SystemMessage so prompt
+        # caches reuse it across distinct user queries.
+        system_sections = [
+            f"""You are an expert biomedical research assistant. Your task is to select the relevant resources to help answer a user's query.
 
 Below are the available resources. For each category, select items that are directly or indirectly relevant to answering the query.
 Be generous in your selection - include resources that might be useful for the task, even if they're not explicitly mentioned in the query.
@@ -41,11 +62,12 @@ AVAILABLE DATA LAKE ITEMS:
 {self._format_resources_for_prompt(resources.get("data_lake", []))}
 
 AVAILABLE SOFTWARE LIBRARIES:
-{self._format_resources_for_prompt(resources.get("libraries", []))}""")
+{self._format_resources_for_prompt(resources.get("libraries", []))}"""
+        ]
 
         # Add know-how section if available
         if "know_how" in resources and resources["know_how"]:
-            prompt_sections.append(f"""
+            system_sections.append(f"""
 AVAILABLE KNOW-HOW DOCUMENTS (Best Practices & Protocols):
 {self._format_resources_for_prompt(resources.get("know_how", []))}""")
 
@@ -85,11 +107,17 @@ IMPORTANT GUIDELINES:
 9. When in doubt about a database tool or molecular biology tool, include it rather than exclude it
 """
 
-        prompt = "\n".join(prompt_sections) + response_format
+        system_prompt = "\n".join(system_sections) + response_format
+        user_prompt = f"USER QUERY: {query}"
+        cache_key = (system_prompt, user_prompt)
 
-        # Check cache
-        if prompt in self._cache:
-            return self._cache[prompt]
+        # Check in-memory cache
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
+        resolved_source = source
+        resolved_model = model
+        cache_enabled = enable_prompt_caching
 
         # Use the provided LLM or create a new one
         if llm is None:
@@ -99,18 +127,64 @@ IMPORTANT GUIDELINES:
             # the model among them - not a pinned provider the deployment may
             # have no key for.
             from biomni.config import BiomniConfig
-            from biomni.llm import get_llm
+            from biomni.llm import ALLOWED_SOURCES, SourceType, get_llm, resolve_source
 
-            llm = get_llm(config=BiomniConfig())
+            cfg = BiomniConfig()
+            llm = get_llm(config=cfg)
+            if resolved_model is None:
+                resolved_model = cfg.llm
+            if resolved_source is None:
+                cfg_source: SourceType | None = cfg.source if cfg.source in ALLOWED_SOURCES else None  # type: ignore[assignment]
+                with contextlib.suppress(ValueError):
+                    resolved_source = resolve_source(cfg.llm, cfg_source, cfg.base_url)
+            if cache_enabled is None:
+                cache_enabled = cfg.enable_prompt_caching
+        else:
+            if resolved_model is None:
+                resolved_model = (
+                    getattr(llm, "model", None) or getattr(llm, "model_name", None) or getattr(llm, "model_id", None)
+                )
+            if resolved_source is None and isinstance(resolved_model, str) and resolved_model:
+                from biomni.llm import resolve_source
+
+                cls_name = type(llm).__name__.lower()
+                cls_mod = type(llm).__module__.lower()
+                with contextlib.suppress(ValueError):
+                    candidate_source = resolve_source(resolved_model)
+                    # Do not infer Anthropic/Bedrock cache_control for a direct
+                    # ChatOpenAI or ChatOllama client (e.g. a custom OpenAI-compat
+                    # endpoint serving a claude-* model alias outside LLMProxy).
+                    is_non_anthropic_client = (
+                        candidate_source != "LLMProxy"
+                        and ("openai" in cls_name or "openai" in cls_mod or "ollama" in cls_name or "ollama" in cls_mod)
+                        and "anthropic" not in cls_name
+                    )
+                    if not is_non_anthropic_client:
+                        resolved_source = candidate_source
+            if cache_enabled is None:
+                from biomni.config import default_config
+
+                cache_enabled = bool(getattr(default_config, "enable_prompt_caching", True))
 
         # Invoke the LLM
         if hasattr(llm, "invoke"):
-            # For LangChain-style LLMs
-            response = llm.invoke([HumanMessage(content=prompt)])
+            # For LangChain-style LLMs: place static catalog in SystemMessage and
+            # query in HumanMessage so prompt caches hit across queries.
+            messages = prepare_messages_for_cache(
+                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)],
+                resolved_source,
+                model=resolved_model,
+                enabled=bool(cache_enabled),
+                rolling_prefix=False,
+            )
+            response = llm.invoke(messages)
+            if usage_tracker is not None and hasattr(usage_tracker, "record"):
+                with contextlib.suppress(Exception):
+                    usage_tracker.record(response)
             response_content = response.content
         else:
             # For other LLM interfaces
-            response_content = str(llm(prompt))
+            response_content = str(llm(f"{system_prompt}\n\n{user_prompt}"))
 
         # Parse the response to extract the selected indices
         selected_indices = self._parse_llm_response(response_content)
@@ -141,7 +215,7 @@ IMPORTANT GUIDELINES:
             ]
 
         # Store in cache
-        self._cache[prompt] = selected_resources
+        self._cache[cache_key] = selected_resources
 
         return selected_resources
 
@@ -184,7 +258,7 @@ IMPORTANT GUIDELINES:
             response = "\n".join([p for p in parts if p])
         elif not isinstance(response, str):
             response = str(response)
-        selected_indices = {"tools": [], "data_lake": [], "libraries": [], "know_how": []}
+        selected_indices: dict[str, list[int]] = {"tools": [], "data_lake": [], "libraries": [], "know_how": []}
 
         # Extract indices for each category
         tools_match = re.search(r"TOOLS:\s*\[(.*?)\]", response, re.IGNORECASE)
