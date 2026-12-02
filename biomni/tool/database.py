@@ -77,58 +77,79 @@ def _query_llm_for_api(prompt, schema, system_template):
         else:
             system_prompt = system_template
 
-        # Get LLM instance using the unified interface with config
-        if cfg is not None:
-            llm = get_llm(model=model, temperature=0.0, api_key=api_key, config=cfg)
+        # Route through ModelRouter ("fast" role) when role overrides or
+        # fallback chains are configured; otherwise build directly via get_llm
+        # so direct unit tests mocking database.get_llm keep exact semantics.
+        from biomni.llm_router import ModelRouter
+
+        env_primary_llm = (os.getenv("BIOMNI_LLM") or os.getenv("BIOMNI_LLM_MODEL") or "").strip() or None
+        router = ModelRouter.from_config(cfg, primary_model=env_primary_llm) if cfg is not None else None
+        if router is not None and (router.has_custom_route("fast") or router.has_custom_route("agent")):
+            response = router.invoke(
+                "fast",
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=prompt),
+                ],
+                cache_system=True,
+                rolling_prefix=False,
+                temperature=0.0,
+                enable_prompt_caching=bool(getattr(cfg, "enable_prompt_caching", True)),
+            )
+            llm_text = extract_message_text(getattr(response, "content", response)).strip()
         else:
-            llm = get_llm(model=model, temperature=0.0, api_key=api_key or "EMPTY")
+            # Get LLM instance using the unified interface with config
+            if cfg is not None:
+                llm = get_llm(model=model, temperature=0.0, api_key=api_key, config=cfg)
+            else:
+                llm = get_llm(model=model, temperature=0.0, api_key=api_key or "EMPTY")
 
-        raw_cfg_source = getattr(cfg, "source", None)
-        cfg_source = raw_cfg_source if raw_cfg_source in ALLOWED_SOURCES else None
-        resolved_source = None
-        try:
-            resolved_source = resolve_source(
-                model=model,
-                source=cfg_source,
-                base_url=getattr(cfg, "base_url", None),
-            )
-        except ValueError:
+            raw_cfg_source = getattr(cfg, "source", None)
+            cfg_source = raw_cfg_source if raw_cfg_source in ALLOWED_SOURCES else None
             resolved_source = None
+            try:
+                resolved_source = resolve_source(
+                    model=model,
+                    source=cfg_source,
+                    base_url=getattr(cfg, "base_url", None),
+                )
+            except ValueError:
+                resolved_source = None
 
-        cache_enabled = bool(getattr(cfg, "enable_prompt_caching", True))
+            cache_enabled = bool(getattr(cfg, "enable_prompt_caching", True))
 
-        # Compose messages and mark the static API schema SystemMessage for caching.
-        messages = prepare_messages_for_cache(
-            [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=prompt),
-            ],
-            resolved_source,
-            model=model,
-            enabled=cache_enabled,
-            rolling_prefix=False,
-        )
-
-        # Query the LLM
-        started = time.monotonic()
-        response = llm.invoke(messages)
-        try:
-            usage = extract_usage(response)
-            emit_event(
-                "llm_call",
-                status="ok",
-                role="database_api",
+            # Compose messages and mark the static API schema SystemMessage for caching.
+            messages = prepare_messages_for_cache(
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=prompt),
+                ],
+                resolved_source,
                 model=model,
-                source=resolved_source,
-                latency_ms=round((time.monotonic() - started) * 1000, 1),
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_tokens=usage.cache_read_tokens,
-                cache_creation_tokens=usage.cache_creation_tokens,
+                enabled=cache_enabled,
+                rolling_prefix=False,
             )
-        except Exception:
-            pass
-        llm_text = extract_message_text(getattr(response, "content", response)).strip()
+
+            # Query the LLM
+            started = time.monotonic()
+            response = llm.invoke(messages)
+            try:
+                usage = extract_usage(response)
+                emit_event(
+                    "llm_call",
+                    status="ok",
+                    role="database_api",
+                    model=model,
+                    source=resolved_source,
+                    latency_ms=round((time.monotonic() - started) * 1000, 1),
+                    input_tokens=usage.input_tokens,
+                    output_tokens=usage.output_tokens,
+                    cache_read_tokens=usage.cache_read_tokens,
+                    cache_creation_tokens=usage.cache_creation_tokens,
+                )
+            except Exception:
+                pass
+            llm_text = extract_message_text(getattr(response, "content", response)).strip()
 
         # Find JSON boundaries (in case LLM adds explanations)
         json_start = llm_text.find("{")

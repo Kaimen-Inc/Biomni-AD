@@ -38,6 +38,7 @@ from biomni.fs_scan import scan_directory
 from biomni.know_how import KnowHowLoader
 from biomni.llm import SourceType, get_llm, model_supports_vision, resolve_source
 from biomni.llm_resilience import LLMUsageTracker, prepare_messages_for_cache, supports_prompt_caching
+from biomni.llm_router import ModelRole, ModelRouter
 from biomni.message_utils import extract_message_text
 from biomni.model.retriever import ToolRetriever
 from biomni.observability import emit_event
@@ -114,6 +115,13 @@ class A1:
             commercial_mode: If True, excludes datasets that require commercial licenses or are non-commercial only
 
         """
+        # Track whether the caller explicitly pinned an LLM/provider override before
+        # falling back to default_config so BIOMNI_MODEL_ROUTES["agent"] is honored
+        # when A1() is constructed with llm=None.
+        explicit_llm = llm is not None
+        explicit_source = source is not None
+        explicit_base_url = base_url is not None
+        explicit_api_key = api_key is not None
         # Use default_config values for unspecified parameters
         if path is None:
             path = default_config.path
@@ -241,29 +249,33 @@ class A1:
         self._sync_data_lake_descriptions()
         module2api = read_module2api()
 
-        self.llm = get_llm(
-            llm,
+        from biomni.llm import ALLOWED_SOURCES
+
+        if source is not None and source not in ALLOWED_SOURCES:
+            raise ValueError(f"Unknown source: {source!r}. Valid: {sorted(ALLOWED_SOURCES)}")
+        valid_source: SourceType | None = source if source in ALLOWED_SOURCES else None
+        # Build the router first so BIOMNI_MODEL_ROUTES["agent"] (primary model,
+        # source, base_url, temperature, api_key_env, fallbacks) is honored
+        # whenever A1() is constructed without an explicit llm= override.
+        self.router = ModelRouter.from_config(
+            default_config,
+            primary_model=llm if explicit_llm else None,
+            primary_source=valid_source if explicit_source else None,
+            primary_base_url=base_url if explicit_base_url else None,
+            primary_api_key=api_key if explicit_api_key else None,
             stop_sequences=["</execute>", "</solution>"],
-            source=source,
-            base_url=base_url,
-            api_key=api_key,
-            config=default_config,
         )
+        self.llm = self.router.get("agent")
+        self._primary_llm = self.llm
         # Resolve the source string once so per-call resilience helpers
         # (prompt caching, telemetry) can dispatch without re-running the
         # auto-detection heuristics.
-        from biomni.llm import ALLOWED_SOURCES
-
-        valid_source: SourceType | None = source if source in ALLOWED_SOURCES else None
+        agent_primary = self.router.route_for("agent").primary
         try:
-            self._llm_source = resolve_source(
-                model=llm or default_config.llm,
-                source=valid_source,
-                base_url=base_url,
-            )
+            self._llm_source = self.router._resolve_hop_source(agent_primary, is_primary_agent_hop=True)
         except ValueError:
             # If detection fails, leave caching disabled rather than crash;
-            # get_llm() above would already have raised on a truly bad config.
+            # router.get("agent") above would already have raised on a truly bad config.
             self._llm_source = None
         # Resolved model name for per-call telemetry and model-aware caching
         # (e.g., Bedrock Claude or proxy auto-schema). Provider objects expose
@@ -273,8 +285,7 @@ class A1:
             getattr(self.llm, "model", None)
             or getattr(self.llm, "model_name", None)
             or getattr(self.llm, "model_id", None)
-            or llm
-            or default_config.llm
+            or agent_primary.model
         )
         self._llm_prompt_caching = bool(
             getattr(default_config, "enable_prompt_caching", False)
@@ -315,23 +326,38 @@ class A1:
         rolling_prefix: bool = True,
         role: str | None = None,
     ) -> BaseMessage:
-        """Invoke ``self.llm`` with rolling prompt-cache annotation and usage tracking.
+        """Invoke the configured LLM (or ``self.router``) with caching, failover, and telemetry.
 
-        Centralizes two cross-cutting concerns so the ReAct nodes and UI
-        helpers (planning, triage) don't have to repeat them:
+        Centralizes cross-cutting concerns so ReAct nodes and UI helpers
+        (planning, triage) share them:
 
-        * Optionally mark the system message (BP1) and rolling conversation
-          tail (BP2) with ``cache_control`` so Anthropic/Bedrock/proxy calls
-          bill repeated prefixes at the cache-read rate.
-        * Record token usage on every response into ``self.usage_tracker``.
-        * Emit a per-call ``llm_call`` telemetry event (latency, outcome,
-          finish reason, token usage) so a slow or failing provider call can be
-          attributed mid-run - the aggregate ``llm_usage`` event only fires once
-          a run completes, which is useless when a run hangs.
+        * Role-aware routing (``agent``, ``planning``, ``fast``, ``vision``)
+          and ordered transient failover (429/502/503/529) via ``self.router``.
+        * Per-hop prompt-cache annotation (BP1 on ``SystemMessage`` + rolling
+          BP2 on conversation tail) adapted automatically per provider.
+        * Per-call token usage accumulation into ``self.usage_tracker`` and
+          structured ``llm_call`` telemetry.
 
         ``cache_system=False`` opts out for one-shot calls with unique
         system prompts (caching wastes a write there).
         """
+        router = getattr(self, "router", None)
+        resolved_role: ModelRole = role if role in ("agent", "planning", "fast", "vision") else "agent"  # type: ignore[assignment]
+        primary_unmodified = self.llm is getattr(self, "_primary_llm", self.llm)
+        use_router = router is not None and (
+            primary_unmodified or (resolved_role != "agent" and router.has_custom_route(resolved_role))
+        )
+        if use_router:
+            return router.invoke(
+                resolved_role,
+                messages,
+                cache_system=cache_system,
+                rolling_prefix=rolling_prefix,
+                usage_tracker=getattr(self, "usage_tracker", None),
+                step=getattr(self, "_react_step", None),
+                primary_override=self.llm if (resolved_role == "agent" and primary_unmodified) else None,
+            )
+
         prepared = (
             prepare_messages_for_cache(
                 messages,
@@ -557,8 +583,10 @@ class A1:
             return HumanMessage(content=blocks)
 
         labels = ", ".join(str(item.get("label", "image")) for item in pending_media)
-        vision_llm = self._get_vision_llm()
-        if vision_llm is None:
+        router = getattr(self, "router", None)
+        use_router_vision = router is not None and hasattr(router, "has_role") and router.has_role("vision")
+        vision_llm = None if use_router_vision else self._get_vision_llm()
+        if not use_router_vision and vision_llm is None:
             fallback_note = (
                 "\n\n[Visual inspection fallback: the active model does not support native image inputs and "
                 f"BIOMNI_VISION_LLM is not configured. Queued visual attachments ({labels}) were not passed as images.]"
@@ -583,49 +611,66 @@ class A1:
                     "image_url": {"url": item["data_url"], "detail": item.get("detail", "auto")},
                 }
             )
-        vision_model_name = (
-            getattr(vision_llm, "model", None)
-            or getattr(vision_llm, "model_name", None)
-            or getattr(vision_llm, "model_id", None)
-            or (credentials.getenv("BIOMNI_VISION_LLM") or "").strip()
-            or "vision"
-        )
-        try:
-            vision_source = resolve_source(vision_model_name)
-        except Exception:
-            vision_source = None
 
-        started = time.monotonic()
-        try:
-            vision_resp = vision_llm.invoke([HumanMessage(content=vision_blocks)])
-            usage = None
+        if use_router_vision and router is not None:
             try:
-                if hasattr(self, "usage_tracker") and self.usage_tracker is not None:
-                    usage = self.usage_tracker.record(vision_resp)
+                vision_resp = router.invoke(
+                    "vision",
+                    [HumanMessage(content=vision_blocks)],
+                    cache_system=False,
+                    rolling_prefix=False,
+                    usage_tracker=getattr(self, "usage_tracker", None),
+                    step=getattr(self, "_react_step", None),
+                )
+                vision_summary = extract_message_text(getattr(vision_resp, "content", vision_resp)).strip()
+            except Exception as exc:
+                logger.warning("Vision fallback model invocation failed: %s", exc, exc_info=True)
+                vision_summary = f"Vision fallback call failed ({type(exc).__name__}: {exc})."
+        else:
+            assert vision_llm is not None
+            vision_model_name = (
+                getattr(vision_llm, "model", None)
+                or getattr(vision_llm, "model_name", None)
+                or getattr(vision_llm, "model_id", None)
+                or (credentials.getenv("BIOMNI_VISION_LLM") or "").strip()
+                or "vision"
+            )
+            try:
+                vision_source = resolve_source(vision_model_name)
             except Exception:
-                logger.debug("vision fallback usage tracking failed", exc_info=True)
-            self._emit_llm_call(
-                vision_resp,
-                time.monotonic() - started,
-                status="ok",
-                usage=usage,
-                model=vision_model_name,
-                source=vision_source,
-                role="vision",
-            )
-            vision_summary = extract_message_text(getattr(vision_resp, "content", vision_resp)).strip()
-        except Exception as exc:
-            self._emit_llm_call(
-                None,
-                time.monotonic() - started,
-                status="error",
-                error_type=type(exc).__name__,
-                model=vision_model_name,
-                source=vision_source,
-                role="vision",
-            )
-            logger.warning("Vision fallback model invocation failed: %s", exc, exc_info=True)
-            vision_summary = f"Vision fallback call failed ({type(exc).__name__}: {exc})."
+                vision_source = None
+
+            started = time.monotonic()
+            try:
+                vision_resp = vision_llm.invoke([HumanMessage(content=vision_blocks)])
+                usage = None
+                try:
+                    if hasattr(self, "usage_tracker") and self.usage_tracker is not None:
+                        usage = self.usage_tracker.record(vision_resp)
+                except Exception:
+                    logger.debug("vision fallback usage tracking failed", exc_info=True)
+                self._emit_llm_call(
+                    vision_resp,
+                    time.monotonic() - started,
+                    status="ok",
+                    usage=usage,
+                    model=vision_model_name,
+                    source=vision_source,
+                    role="vision",
+                )
+                vision_summary = extract_message_text(getattr(vision_resp, "content", vision_resp)).strip()
+            except Exception as exc:
+                self._emit_llm_call(
+                    None,
+                    time.monotonic() - started,
+                    status="error",
+                    error_type=type(exc).__name__,
+                    model=vision_model_name,
+                    source=vision_source,
+                    role="vision",
+                )
+                logger.warning("Vision fallback model invocation failed: %s", exc, exc_info=True)
+                vision_summary = f"Vision fallback call failed ({type(exc).__name__}: {exc})."
 
         return HumanMessage(
             content=(f'{continuation}\n\n<vision_summary attachments="{labels}">\n{vision_summary}\n</vision_summary>')
@@ -2818,15 +2863,24 @@ Each library is listed with its description to help you understand its functiona
             "know_how": know_how_summaries,
         }
 
-        # Use prompt-based retrieval with the agent's LLM (with BP1 caching + usage tracking)
+        # Use prompt-based retrieval with the fast router role when customized,
+        # else the agent's primary LLM (with BP1 caching + usage tracking).
+        router = getattr(self, "router", None)
+        use_fast_router = (
+            router is not None
+            and hasattr(router, "has_custom_route")
+            and router.has_custom_route("fast")
+            and self.llm is getattr(self, "_primary_llm", self.llm)
+        )
         selected_resources = self.retriever.prompt_based_retrieval(
             prompt,
             resources,
-            llm=self.llm,
+            llm=None if use_fast_router else self.llm,
             source=getattr(self, "_llm_source", None),
             model=getattr(self, "_llm_model_name", None),
-            enable_prompt_caching=getattr(self, "_llm_prompt_caching", None),
+            enable_prompt_caching=None if use_fast_router else getattr(self, "_llm_prompt_caching", None),
             usage_tracker=getattr(self, "usage_tracker", None),
+            router=router if use_fast_router else None,
         )
 
         if self.network_limited_mode:

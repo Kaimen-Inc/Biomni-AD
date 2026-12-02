@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 PROXY_USER_HEADER = "X-User-Id"
 PROXY_WORKSPACE_HEADER = "X-Workspace-Id"
-ProxySchema = Literal["openai", "anthropic"]
+ProxySchema = Literal["auto", "openai", "anthropic"]
 
 
 @dataclass(frozen=True)
@@ -54,6 +54,24 @@ class LLMProxySettings:
         """Base URL for the Anthropic SDK, which appends ``/v1/messages``."""
         return self.root_url
 
+    def schema_for_model(self, model: str | None = None) -> Literal["openai", "anthropic"]:
+        """Resolve the wire schema to use for ``model``.
+
+        When ``BIOMNI_LLM_PROXY_SCHEMA`` is ``openai`` or ``anthropic``, that
+        explicit schema is always used. When it is ``auto``, Claude models
+        route to ``/v1/messages`` (``anthropic``) and all other models route
+        to ``/v1/chat/completions`` (``openai``), enabling mixed Claude +
+        GPT/Gemini multi-backend routing behind a single GRIP proxy.
+        """
+        if self.schema == "anthropic":
+            return "anthropic"
+        if self.schema == "openai":
+            return "openai"
+        name = (model or "").strip().lower()
+        if "claude" in name:
+            return "anthropic"
+        return "openai"
+
 
 def llm_proxy_settings() -> LLMProxySettings | None:
     """The configured LLM proxy, or ``None`` when model calls go direct.
@@ -62,8 +80,10 @@ def llm_proxy_settings() -> LLMProxySettings | None:
     ``/v1`` base the platform documents - ``https://proxy.example`` and
     ``https://proxy.example/v1`` mean the same thing, since which of the two an
     operator is handed is a coin toss. ``BIOMNI_LLM_PROXY_SCHEMA`` picks the API
-    to speak: ``openai`` (the default, and what the platform documents) or
-    ``anthropic``, for a Claude deployment the proxy serves in its native schema.
+    to speak: ``openai`` (the default, and what the platform documents),
+    ``anthropic`` for a Claude deployment served in its native schema, or
+    ``auto`` to dispatch Claude models to ``/v1/messages`` and non-Claude
+    models to ``/v1/chat/completions``.
 
     Raises ``ValueError`` for a schema it does not know, so a typo fails loudly
     instead of quietly speaking the wrong API.
@@ -74,7 +94,7 @@ def llm_proxy_settings() -> LLMProxySettings | None:
     root = raw[: -len("/v1")] if raw.endswith("/v1") else raw
     schema = (credentials.getenv("BIOMNI_LLM_PROXY_SCHEMA") or "openai").strip().lower()
     if schema not in get_args(ProxySchema):
-        raise ValueError(f"BIOMNI_LLM_PROXY_SCHEMA must be 'openai' or 'anthropic', not {schema!r}")
+        raise ValueError(f"BIOMNI_LLM_PROXY_SCHEMA must be 'auto', 'openai', or 'anthropic', not {schema!r}")
     return LLMProxySettings(
         root_url=root.rstrip("/"),
         # Through the vault: os.environ loses credentials while generated code

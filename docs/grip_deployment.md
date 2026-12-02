@@ -43,7 +43,7 @@ Logs are one JSON object per line on stdout.
 | `BIOMNI_LLM_PROXY_URL` | the proxy's address, for example `https://<proxy-host>/v1` | Sends every model call through the platform's LLM proxy. The address works with or without the trailing `/v1`. |
 | `BIOMNI_LLM_PROXY_API_KEY` | the proxy's API token, from a Secret | Sent as `Authorization: Bearer <token>` on every call. |
 | `BIOMNI_LLM` | the name of the model the proxy serves | Sent as the `model` of every request. |
-| `BIOMNI_LLM_PROXY_SCHEMA` | `openai` (the default) or `anthropic` | The API the proxy speaks for that model. |
+| `BIOMNI_LLM_PROXY_SCHEMA` | `openai` (default), `anthropic`, or `auto` | The API the proxy speaks (`auto` dispatches Claude to `/v1/messages` and all other models to `/v1/chat/completions`). |
 | `BIOMNI_USER_DATA_PATH` | `/app/user-data` | The user's workspace. |
 | `BIOMNI_OUTPUT_ROOT` | a directory on a writable volume, see [Where results go](#where-results-go) | Where each run's results are written. |
 | `BIOMNI_DISABLE_DOWNLOADS` | `true` | Results leave a workspace only through the airlock, so the app offers no download of its own. Results must then be inside the folder the airlock exports from, see `BIOMNI_AIRLOCK_ROOT`. A value that is not `true` or `false` counts as `true`. See [Export and sign-out](#export-and-sign-out). |
@@ -134,7 +134,8 @@ A call with no gateway identity behind it is never sent: the user is told why, a
 | `BIOMNI_LLM_PROXY_SCHEMA` | Endpoint | Notes |
 |---|---|---|
 | `openai` | `POST <proxy>/v1/chat/completions` | For reasoning models (`gpt-5*` and the o-series: `o1`, `o3`, `o4-mini` and so on), `temperature` and `stop` are left out, since those models reject them. |
-| `anthropic` | `POST <proxy>/v1/messages` | The token is sent as a bearer token, and no `x-api-key` header is sent. The system prompt carries a `cache_control` marker, so the provider can reuse it from one turn to the next. |
+| `anthropic` | `POST <proxy>/v1/messages` | The token is sent as a bearer token, and no `x-api-key` header is sent. The system prompt and rolling conversation tail carry `cache_control` markers, so the provider can reuse repeated prefixes from one turn to the next. |
+| `auto` | `/v1/messages` for Claude; `/v1/chat/completions` for all others | Enables mixed Claude + GPT/Gemini role routing (`BIOMNI_PLANNING_LLM`, `BIOMNI_FAST_LLM`, `BIOMNI_VISION_LLM`) and ordered transient failover (`BIOMNI_FALLBACK_LLMS`, `BIOMNI_MODEL_ROUTES`) behind the same GRIP proxy while attaching `X-User-Id` and `X-Workspace-Id` on every hop. |
 
 If the proxy refuses requests that carry `cache_control`, set `BIOMNI_ENABLE_PROMPT_CACHING=false`.
 Biomni-AD does not use `/v1/embeddings`.

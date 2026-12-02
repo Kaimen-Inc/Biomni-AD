@@ -57,12 +57,13 @@ executor moved to a separate process or sandbox (see ARCHITECTURE.md §9.4).
 Deployments exposed to untrusted users should pair this with a provider-side
 spend cap and a key scoped to that deployment.
 
-**Known gap.** boto3 (and therefore ``ChatBedrock``) resolves AWS credentials
-from the environment when its client is constructed, so a Bedrock client built
-inside a scrub window would not find env-supplied keys. It falls back to
-``~/.aws`` and instance metadata, which are unaffected. Nothing in this repo
-uses Bedrock by default; wire the keys through :func:`getenv` explicitly if that
-changes.
+**Known gap.** ``biomni.llm.get_llm`` reads ``AWS_ACCESS_KEY_ID``,
+``AWS_SECRET_ACCESS_KEY``, and ``AWS_SESSION_TOKEN`` through :func:`getenv`
+explicitly, so IAM-key Bedrock clients build safely inside a scrub window.
+``AWS_BEARER_TOKEN_BEDROCK`` is still resolved from the environment by newer
+``botocore`` releases, so bearer-token Bedrock clients built during another
+chat's code step may need IAM credentials or pre-construction outside the
+window.
 """
 
 from __future__ import annotations
@@ -104,6 +105,9 @@ _CREDENTIAL_NAMES = frozenset(
     {
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
+        # May hold provider routing config / custom endpoint metadata that
+        # generated code must not inspect or tamper with.
+        "BIOMNI_MODEL_ROUTES",
     }
 )
 
@@ -171,6 +175,18 @@ _TAMPER_PROTECTED_ENV = frozenset(
         "BIOMNI_WEB_SEARCH_PROVIDER",
         "BIOMNI_VISION_LLM",
         "BIOMNI_MODEL_SUPPORTS_VISION",
+        "BIOMNI_PLANNING_LLM",
+        "BIOMNI_FAST_LLM",
+        "BIOMNI_FALLBACK_LLMS",
+        "BIOMNI_GEMINI_NATIVE",
+        "BIOMNI_CUSTOM_BASE_URL",
+        "BIOMNI_SOURCE",
+        "LLM_SOURCE",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "ENDPOINT_URL",
+        "OPENAI_ENDPOINT",
+        "DEPLOYMENT_NAME",
         "BIOMNI_LLM_PROXY_URL",
         "BIOMNI_LLM_PROXY_SCHEMA",
     }

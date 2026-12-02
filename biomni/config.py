@@ -6,7 +6,7 @@ Maintains full backward compatibility with existing code.
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from biomni import credentials
@@ -31,19 +31,31 @@ def resolve_data_lake_root() -> str:
 def resolve_default_llm(fallback: str = "claude-sonnet-4-5") -> str:
     """Pick the default LLM model name from environment.
 
-    Precedence: BIOMNI_LLM > Azure OpenAI deployment > Azure Anthropic deployment > fallback.
+    Precedence: BIOMNI_LLM / BIOMNI_LLM_MODEL > BIOMNI_MODEL_ROUTES["agent"] >
+    Azure OpenAI deployment > Azure Anthropic deployment > fallback.
 
     Azure OpenAI is selected only when DEPLOYMENT_NAME + ENDPOINT_URL + AZURE_OPENAI_API_KEY
     are all set. Azure Anthropic requires DEPLOYMENT_NAME + ENDPOINT_URL containing
     "anthropic" + AZURE_ANTHROPIC_API_KEY. This avoids misrouting users who configure
     both Azure providers with overlapping env vars.
     """
-    override = os.getenv("BIOMNI_LLM")
+    override = (os.getenv("BIOMNI_LLM") or os.getenv("BIOMNI_LLM_MODEL") or "").strip()
     if override:
         return override
 
-    deployment = os.getenv("DEPLOYMENT_NAME")
-    endpoint = os.getenv("ENDPOINT_URL")
+    raw_routes = (credentials.getenv("BIOMNI_MODEL_ROUTES") or "").strip()
+    if raw_routes:
+        try:
+            from biomni.llm_router import parse_model_routes
+
+            parsed_routes = parse_model_routes(raw_routes)
+            if "agent" in parsed_routes:
+                return parsed_routes["agent"].primary.model
+        except ValueError:
+            pass
+
+    deployment = credentials.getenv("DEPLOYMENT_NAME")
+    endpoint = credentials.getenv("ENDPOINT_URL")
     if deployment and endpoint:
         if credentials.getenv("AZURE_OPENAI_API_KEY"):
             return f"azure-{deployment}"
@@ -51,6 +63,29 @@ def resolve_default_llm(fallback: str = "claude-sonnet-4-5") -> str:
             return deployment
 
     return fallback
+
+
+def resolve_session_agent_llm(default_llm: str) -> str | None:
+    """Return the ``llm`` argument for constructing A1/AD1 in a chat session.
+
+    Returns ``None`` only when neither ``BIOMNI_LLM`` nor ``BIOMNI_LLM_MODEL``
+    is set and ``BIOMNI_MODEL_ROUTES`` explicitly defines an ``"agent"`` route,
+    so A1/AD1 honors every field of ``BIOMNI_MODEL_ROUTES["agent"]`` while
+    non-agent routes (e.g. ``fast`` or ``vision`` only) preserve ``default_llm``
+    (including Azure auto-detected deployments).
+    """
+    if (os.getenv("BIOMNI_LLM") or os.getenv("BIOMNI_LLM_MODEL") or "").strip():
+        return default_llm
+    raw_routes = (credentials.getenv("BIOMNI_MODEL_ROUTES") or "").strip()
+    if raw_routes:
+        try:
+            from biomni.llm_router import parse_model_routes
+
+            if "agent" in parse_model_routes(raw_routes):
+                return None
+        except ValueError:
+            pass
+    return default_llm
 
 
 @dataclass
@@ -114,10 +149,17 @@ class BiomniConfig:
 
     # Custom model settings (for custom LLM serving)
     base_url: str | None = None
-    api_key: str | None = None  # Only for custom models, not provider API keys
+    api_key: str | None = field(default=None, repr=False)  # Only for custom models, not provider API keys
 
     # LLM source (auto-detected if None)
     source: str | None = None
+
+    # Multi-backend model routing overrides (HARN-02 / D5)
+    planning_llm: str | None = None
+    fast_llm: str | None = None
+    vision_llm: str | None = None
+    fallback_llms: list[str] = field(default_factory=list)
+    model_routes: str | None = field(default=None, repr=False)
 
     # Third-party integrations
     protocols_io_access_token: str | None = None
@@ -143,12 +185,31 @@ class BiomniConfig:
             self.commercial_mode = os.getenv("BIOMNI_COMMERCIAL_MODE").lower() == "true"
         if os.getenv("BIOMNI_TEMPERATURE"):
             self.temperature = float(os.getenv("BIOMNI_TEMPERATURE"))
-        if os.getenv("BIOMNI_CUSTOM_BASE_URL"):
-            self.base_url = os.getenv("BIOMNI_CUSTOM_BASE_URL")
+        if credentials.getenv("BIOMNI_CUSTOM_BASE_URL"):
+            self.base_url = credentials.getenv("BIOMNI_CUSTOM_BASE_URL")
         if credentials.getenv("BIOMNI_CUSTOM_API_KEY"):
             self.api_key = credentials.getenv("BIOMNI_CUSTOM_API_KEY")
-        if os.getenv("BIOMNI_SOURCE"):
-            self.source = os.getenv("BIOMNI_SOURCE")
+        if credentials.getenv("BIOMNI_SOURCE"):
+            self.source = credentials.getenv("BIOMNI_SOURCE")
+
+        # Multi-backend model routing env overrides (read via credentials vault so
+        # generated code inside scrubbed_environ() cannot retarget routes).
+        # Ignore whitespace-only env strings so programmatic BiomniConfig fields stay intact.
+        env_planning = (credentials.getenv("BIOMNI_PLANNING_LLM") or "").strip()
+        if env_planning:
+            self.planning_llm = env_planning
+        env_fast = (credentials.getenv("BIOMNI_FAST_LLM") or "").strip()
+        if env_fast:
+            self.fast_llm = env_fast
+        env_vision = (credentials.getenv("BIOMNI_VISION_LLM") or "").strip()
+        if env_vision:
+            self.vision_llm = env_vision
+        env_fallbacks = (credentials.getenv("BIOMNI_FALLBACK_LLMS") or "").strip()
+        if env_fallbacks:
+            self.fallback_llms = [part.strip() for part in env_fallbacks.split(",") if part.strip()]
+        env_routes = (credentials.getenv("BIOMNI_MODEL_ROUTES") or "").strip()
+        if env_routes:
+            self.model_routes = env_routes
 
         # LLM resilience env-var overrides.
         if os.getenv("BIOMNI_LLM_MAX_RETRIES"):
@@ -189,8 +250,12 @@ class BiomniConfig:
             "auto_network_limited_mode": self.auto_network_limited_mode,
             "commercial_mode": self.commercial_mode,
             "base_url": self.base_url,
-            "api_key": self.api_key,
+            "api_key": "***" if self.api_key and self.api_key != "EMPTY" else self.api_key,
             "source": self.source,
+            "planning_llm": self.planning_llm,
+            "fast_llm": self.fast_llm,
+            "vision_llm": self.vision_llm,
+            "fallback_llms": list(self.fallback_llms),
         }
 
 
