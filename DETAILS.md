@@ -89,7 +89,7 @@ Biomni/
 │   ├── env_desc_cm.py             # Commercial-mode data lake variant
 │   ├── llm.py                     # Multi-provider LLM factory
 │   ├── utils.py                   # Utility functions
-│   └── version.py                 # Package version (0.0.8)
+│   └── version.py                 # Single-source SemVer package version & release tag validator
 │
 ├── chainlit_app.py                # Chainlit UI entry point (plan-then-approve workflow)
 ├── run_chainlit.sh                # Chainlit launcher script

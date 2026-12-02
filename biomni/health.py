@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from biomni import credentials
 from biomni.identity import trust_auth_headers
 from biomni.llm_proxy import llm_proxy_settings
+from biomni.version import __version__
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,7 +49,9 @@ _PROVIDER_KEY_ENVS = (
 
 def build_info() -> dict[str, str]:
     """Image provenance, surfaced in probe payloads to confirm which build is live."""
-    info: dict[str, str] = {}
+    info: dict[str, str] = {
+        "version": (os.getenv("BIOMNI_VERSION") or "").strip() or __version__,
+    }
     sha = os.getenv("BIOMNI_GIT_SHA") or os.getenv("GIT_SHA")
     ref = os.getenv("BIOMNI_GIT_REF") or os.getenv("GIT_REF")
     if sha:

@@ -82,7 +82,8 @@ version = {attr = "biomni.version.__version__"}
 # (which is not part of the wheel). It imports `chainlit` at module top, so
 # shipping it would make chainlit a hidden hard dep for anyone who happens to
 # `from chainlit_ui...` against the installed wheel - keep it source-only.
-exclude = ["test*", "tutorials*", "chainlit_ui*"]
+# docs/ holds Sphinx config and doc generators, never an installable package.
+exclude = ["test*", "tutorials*", "chainlit_ui*", "docs*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

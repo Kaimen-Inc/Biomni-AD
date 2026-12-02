@@ -17,18 +17,18 @@ This directory contains scripts and configuration files to set up a comprehensiv
 
 **Biomni-AD** (this repository) is maintained by **[Kaimen, Inc.](https://github.com/Kaimen-Inc/Biomni-AD)**, building on the foundational [Biomni](https://github.com/snap-stanford/Biomni) platform by Stanford's SNAP Lab.
 
-## Branch Guide
+## Branch & Release Guide
 
-| Branch | Purpose |
-|--------|---------|
-| [`feat/adworkbench`](https://github.com/Kaimen-Inc/Biomni-AD/tree/feat/adworkbench) | **Recommended install branch** - AD Workbench integration with tighter dataset integration and containerization that works broadly. |
-| [`biomni-ad`](https://github.com/Kaimen-Inc/Biomni-AD/tree/biomni-ad) | **Primary stable branch** - Biomni-AD specialization without AD Workbench-specific deployment features. |
-| `main` | Upstream [Stanford SNAP Biomni](https://github.com/snap-stanford/Biomni). Periodically merged into `biomni-ad`. Read-only from this fork. |
+| Branch / Tag | Purpose |
+|--------------|---------|
+| [`v1.0.0` (Releases)](https://github.com/Kaimen-Inc/Biomni-AD/releases) | **Recommended reproducible release** - Pinned SemVer release matching published GHCR images. |
+| [`biomni-ad`](https://github.com/Kaimen-Inc/Biomni-AD/tree/biomni-ad) | **Default trunk branch** - Active Biomni-AD development with AD Workbench / GRIP integration and containerization. |
+| `main` | Upstream [Stanford SNAP Biomni](https://github.com/snap-stanford/Biomni) mirror. Read-only from this fork. |
 
-Install from the `feat/adworkbench` branch (recommended):
+Install from the pinned release tag (recommended):
 
 ```bash
-pip install git+https://github.com/Kaimen-Inc/Biomni-AD.git@feat/adworkbench
+pip install git+https://github.com/Kaimen-Inc/Biomni-AD.git@v1.0.0
 ```
 
 ## AD Data Lake

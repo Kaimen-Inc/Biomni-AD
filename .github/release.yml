@@ -1,0 +1,27 @@
+# Categorizes merged pull requests when GitHub generates release notes for a v* tag.
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: "Features & Capabilities"
+      labels:
+        - enhancement
+        - feature
+    - title: "Fixes & Hardening"
+      labels:
+        - bug
+        - fix
+        - security
+    - title: "Container, CI & Dependencies"
+      labels:
+        - docker
+        - ci
+        - dependencies
+    - title: "Documentation"
+      labels:
+        - documentation
+        - docs
+    - title: "Other Changes"
+      labels:
+        - "*"

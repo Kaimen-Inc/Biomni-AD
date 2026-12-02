@@ -155,7 +155,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: biomni-ad
-          image: ghcr.io/kaimen-inc/biomni-ad:latest # pin to a sha- tag in prod
+          image: ghcr.io/kaimen-inc/biomni-ad:1.0.0 # pin to a release or :sha-<commit> tag in prod
           ports:
             - name: http
               containerPort: 8000

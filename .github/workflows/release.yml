@@ -1,0 +1,161 @@
+name: Release
+
+# Triggered when a SemVer tag (e.g. v1.0.0 or v1.1.0-rc.1) is pushed.
+# Enforces that:
+#   1. The git tag matches biomni.version.__version__ and strict SemVer syntax.
+#   2. The tagged commit is on the canonical biomni-ad trunk.
+#   3. Lint, bytecode compilation, and full test suites pass before cutting a release.
+#   4. Python wheel + sdist + SHA-256 checksums are built and published on a
+#      GitHub Release alongside GHCR container pull instructions.
+#
+# Actions are pinned to commit SHAs matching ci.yml; Dependabot proposes updates.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag, trunk ancestry & test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Verify tag matches biomni.__version__ and trunk ancestry
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python biomni/version.py --verify-tag "$TAG_NAME"
+          if ! git show-ref --verify --quiet refs/remotes/origin/biomni-ad; then
+            git fetch --no-tags origin +refs/heads/biomni-ad:refs/remotes/origin/biomni-ad
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/biomni-ad; then
+            echo "ERROR: Tagged commit ${COMMIT_SHA} is not an ancestor of origin/biomni-ad." >&2
+            exit 1
+          fi
+
+      - name: Lint and compile-check
+        run: |
+          python -m pip install --upgrade pip "ruff==0.12.7"
+          ruff check .
+          ruff format --check .
+          python -m compileall -q biomni chainlit_app.py tests
+
+      - name: Run test suite (with Chainlit extra) and verify wheel/sdist build
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python -m pip install -e ".[chainlit]" pytest build
+          python -m pytest -q
+          python -m build --sdist --wheel
+          VERSION="${TAG_NAME#v}"
+          PEP440_VERSION="$(python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "$VERSION")"
+          test -f "dist/biomni-${PEP440_VERSION}-py3-none-any.whl"
+          test -f "dist/biomni-${PEP440_VERSION}.tar.gz"
+
+  publish:
+    name: Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Build Python distributions and checksums
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build
+          python -m build --sdist --wheel
+          (
+            cd dist
+            sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          )
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG_NAME#v}"
+          SHORT_SHA="${COMMIT_SHA::7}"
+          IS_PRE="$(python biomni/version.py --check-prerelease "$TAG_NAME")"
+          IMAGE_REPO="$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+
+          PREV_TAG="$(gh api "repos/${REPO}/releases" | python biomni/version.py --previous-release-tag "$TAG_NAME")"
+          NOTES_ARGS=(-f tag_name="$TAG_NAME" -f target_commitish="$COMMIT_SHA")
+          if [ -n "$PREV_TAG" ]; then
+            NOTES_ARGS+=(-f previous_tag_name="$PREV_TAG")
+          fi
+          GENERATED_NOTES="$(
+            gh api -X POST "repos/${REPO}/releases/generate-notes" \
+              "${NOTES_ARGS[@]}" \
+              --jq .body
+          )"
+
+          {
+            echo "## Deployment & Installation"
+            echo ""
+            echo "### Container Image (GHCR)"
+            echo "- **Immutable commit tag (recommended for production / GRIP / AKS):** \`ghcr.io/${IMAGE_REPO}:sha-${SHORT_SHA}\`"
+            echo "- **Release SemVer tag:** \`ghcr.io/${IMAGE_REPO}:${VERSION}\`"
+            if [ "$IS_PRE" = "false" ]; then
+              MAJOR_MINOR="${VERSION%.*}"
+              echo "- **Release line alias:** \`ghcr.io/${IMAGE_REPO}:${MAJOR_MINOR}\`"
+            fi
+            echo ""
+            echo "### Python Package"
+            echo "\`\`\`bash"
+            echo "pip install \"git+https://github.com/${REPO}.git@${TAG_NAME}\""
+            echo "\`\`\`"
+            echo ""
+            printf '%s\n' "$GENERATED_NOTES"
+          } > release_notes.md
+
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber --repo "$REPO"
+            gh release edit "$TAG_NAME" --title "Biomni-AD ${TAG_NAME}" --notes-file release_notes.md --repo "$REPO"
+          else
+            EXTRA_FLAGS=("--latest")
+            if [ "$IS_PRE" = "true" ]; then
+              EXTRA_FLAGS=("--prerelease")
+            fi
+            gh release create "$TAG_NAME" \
+              dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
+              --repo "$REPO" \
+              --target "$COMMIT_SHA" \
+              --title "Biomni-AD ${TAG_NAME}" \
+              --notes-file release_notes.md \
+              "${EXTRA_FLAGS[@]}"
+          fi

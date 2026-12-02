@@ -8,12 +8,14 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.abspath("../../"))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+
+from biomni.version import __version__
 
 project = "biomni"
 copyright = "2025, Biomni"
 author = "Biomni"
-release = "0.0.8"
+release = __version__
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
