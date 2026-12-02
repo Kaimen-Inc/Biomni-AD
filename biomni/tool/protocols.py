@@ -36,10 +36,12 @@ def _access_token() -> str | None:
     make the process a sandbox (see biomni/credentials.py) but it stops this
     module handing out a long-lived copy of a value the scrub exists to hide.
     """
-    token = credentials.getenv("PROTOCOLS_IO_ACCESS_TOKEN") or credentials.getenv("BIOMNI_PROTOCOLS_IO_ACCESS_TOKEN")
+    token = (credentials.getenv("PROTOCOLS_IO_ACCESS_TOKEN") or "").strip() or (
+        credentials.getenv("BIOMNI_PROTOCOLS_IO_ACCESS_TOKEN") or ""
+    ).strip()
     if not token and default_config is not None:
-        token = getattr(default_config, "protocols_io_access_token", None)
-    return token
+        token = (getattr(default_config, "protocols_io_access_token", None) or "").strip()
+    return token or None
 
 
 def search_protocols(
@@ -92,7 +94,7 @@ def search_protocols(
 
     try:
         # Make API request
-        response = requests.get(url, headers=headers, params=params)
+        response = requests.get(url, headers=headers, params=params, timeout=30)
         response.raise_for_status()
 
         data = response.json()

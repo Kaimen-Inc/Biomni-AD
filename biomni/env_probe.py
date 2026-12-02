@@ -59,6 +59,7 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     # Packaged under either capitalisation depending on the channel.
     "FastTree": ("FastTree", "fasttree"),
     "PyMassSpec": ("PyMassSpec", "pyms"),
+    "cnvkit": ("cnvkit.py", "cnvkit"),
 }
 
 # Below this share of the catalogue, assume the probe is broken rather than the

@@ -369,16 +369,26 @@ def write_python_code(request: str):
 def execute_graphql_query(
     query: str,
     variables: dict,
-    api_address: str = "https://api.genetics.opentargets.org/graphql",
+    api_address: str = "https://api.platform.opentargets.org/api/v4/graphql",
+    timeout: float | tuple[float, float] = (10, 45),
 ) -> dict:
     """Executes a GraphQL query with variables and returns the data as a dictionary."""
     headers = {"Content-Type": "application/json"}
-    response = requests.post(api_address, json={"query": query, "variables": variables}, headers=headers)
+    try:
+        response = requests.post(
+            api_address,
+            json={"query": query, "variables": variables},
+            headers=headers,
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        return {"error": f"GraphQL request failed: {exc}"}
     if response.status_code == 200:
-        return response.json()
-    else:
-        print(response.text)
-        response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError as exc:
+            return {"error": f"GraphQL response was not valid JSON: {exc}", "details": response.text}
+    return {"error": f"GraphQL query failed with HTTP {response.status_code}", "details": response.text}
 
 
 def get_tool_decorated_functions(relative_path):
@@ -843,6 +853,8 @@ def textify_api_dict(api_dict):
     """Convert a nested API dictionary to a nicely formatted string."""
     lines = []
     for category, methods in api_dict.items():
+        if not methods:
+            continue
         lines.append(f"Import file: {category}")
         lines.append("=" * (len("Import file: ") + len(category)))
         for method in methods:

@@ -1,12 +1,12 @@
 import json
+import math
 import os
 import pickle
 import time
+import urllib.parse
 from typing import Any
 
 import requests
-from Bio.Blast import NCBIWWW, NCBIXML
-from Bio.Seq import Seq
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from biomni import credentials
@@ -109,8 +109,38 @@ def _query_llm_for_api(prompt, schema, system_template):
         return {"success": False, "error": f"Error querying LLM: {str(e)}"}
 
 
-def _query_rest_api(endpoint, method="GET", params=None, headers=None, json_data=None, description=None):
-    """General helper function to query REST APIs with consistent error handling.
+_REST_DEFAULT_TIMEOUT = (10, 45)
+_REST_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_REST_RETRY_WAITS = (1.0, 2.0)
+
+
+def _retry_delay(response, default_wait: float) -> float:
+    """Honor finite numeric Retry-After headers, capped so a tool call never stalls."""
+    if response is not None:
+        raw = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val):
+                    return min(10.0, max(0.0, val))
+            except ValueError:
+                pass
+    return default_wait
+
+
+def _query_rest_api(
+    endpoint,
+    method="GET",
+    params=None,
+    headers=None,
+    json_data=None,
+    description=None,
+    *,
+    data=None,
+    timeout=_REST_DEFAULT_TIMEOUT,
+    retry_waits=_REST_RETRY_WAITS,
+):
+    """General helper function to query REST APIs with consistent timeout, retry, and error handling.
 
     Parameters
     ----------
@@ -120,6 +150,9 @@ def _query_rest_api(endpoint, method="GET", params=None, headers=None, json_data
     headers (dict, optional): HTTP headers for the request
     json_data (dict, optional): JSON data for POST requests
     description (str, optional): Description of this query for error messages
+    data (dict, optional): Form-encoded body for POST requests
+    timeout (float | tuple[float, float]): Request connect/read timeout in seconds
+    retry_waits (tuple[float, ...]): Backoff delays before retrying transient 429/5xx or network failures
 
     Returns
     -------
@@ -134,45 +167,71 @@ def _query_rest_api(endpoint, method="GET", params=None, headers=None, json_data
     if description is None:
         description = f"{method} request to {endpoint}"
 
+    method_upper = method.upper()
+    if method_upper not in {"GET", "POST"}:
+        return {"success": False, "error": f"Unsupported HTTP method: {method}"}
+
     url_error = None
+    last_exc: Exception | None = None
+    response = None
 
-    try:
-        # Make the API request
-        if method.upper() == "GET":
-            response = requests.get(endpoint, params=params, headers=headers)
-        elif method.upper() == "POST":
-            response = requests.post(endpoint, params=params, headers=headers, json=json_data)
-        else:
-            return {"error": f"Unsupported HTTP method: {method}"}
-
-        url_error = str(response.text)
-        response.raise_for_status()
-
-        # Try to parse JSON response
+    for wait_s in (*retry_waits, None):
+        url_error = None
         try:
-            result = response.json()
-        except ValueError:
-            # Return raw text if not JSON
-            result = {"raw_text": response.text}
+            if method_upper == "GET":
+                response = requests.get(endpoint, params=params, headers=headers, timeout=timeout)
+            else:
+                post_kwargs: dict[str, Any] = {"params": params, "headers": headers, "timeout": timeout}
+                if json_data is not None:
+                    post_kwargs["json"] = json_data
+                if data is not None:
+                    post_kwargs["data"] = data
+                response = requests.post(endpoint, **post_kwargs)
 
-        return {
-            "success": True,
-            "query_info": {
-                "endpoint": endpoint,
-                "method": method,
-                "description": description,
-            },
-            "result": result,
-        }
+            url_error = str(response.text)
+            if response.status_code in _REST_RETRY_STATUSES and wait_s is not None:
+                time.sleep(_retry_delay(response, wait_s))
+                continue
 
-    except Exception as e:
-        error_msg = str(e)
-        response_text = ""
+            response.raise_for_status()
 
-        # Try to get more detailed error info from response
-        if hasattr(e, "response") and e.response:
+            # Try to parse JSON response
             try:
-                error_json = e.response.json()
+                result = response.json()
+            except ValueError:
+                # Return raw text if not JSON
+                result = {"raw_text": response.text}
+
+            return {
+                "success": True,
+                "query_info": {
+                    "endpoint": endpoint,
+                    "method": method,
+                    "description": description,
+                },
+                "result": result,
+            }
+        except requests.RequestException as e:
+            last_exc = e
+            if wait_s is not None and (
+                getattr(e, "response", None) is None or e.response.status_code in _REST_RETRY_STATUSES
+            ):
+                time.sleep(_retry_delay(getattr(e, "response", None), wait_s))
+                continue
+            break
+        except Exception as e:
+            last_exc = e
+            break
+
+    error_msg = str(last_exc) if last_exc is not None else "Unknown API error"
+    response_text = ""
+
+    # Try to get more detailed error info from response
+    err_response = getattr(last_exc, "response", None) if last_exc is not None else None
+    if err_response is not None:
+        try:
+            error_json = err_response.json()
+            if isinstance(error_json, dict):
                 if "messages" in error_json:
                     error_msg = "; ".join(error_json["messages"])
                 elif "message" in error_json:
@@ -181,20 +240,42 @@ def _query_rest_api(endpoint, method="GET", params=None, headers=None, json_data
                     error_msg = error_json["error"]
                 elif "detail" in error_json:
                     error_msg = error_json["detail"]
-            except Exception:
-                response_text = e.response.text
+        except Exception:
+            response_text = err_response.text
 
-        return {
-            "success": False,
-            "error": f"API error: {error_msg}",
-            "query_info": {
-                "endpoint": endpoint,
-                "method": method,
-                "description": description,
-            },
-            "response_url_error": url_error,
-            "response_text": response_text,
-        }
+    return {
+        "success": False,
+        "error": f"API error: {error_msg}",
+        "query_info": {
+            "endpoint": endpoint,
+            "method": method,
+            "description": description,
+        },
+        "response_url_error": url_error,
+        "response_text": response_text,
+    }
+
+
+def _ncbi_identity_fields() -> dict[str, str]:
+    """Optional NCBI contact and API-key fields sent in POST bodies, never URLs."""
+    fields: dict[str, str] = {"tool": "Biomni-AD"}
+    email = (os.getenv("NCBI_EMAIL") or "").strip()
+    if email:
+        fields["email"] = email
+    api_key = (credentials.getenv("NCBI_API_KEY") or "").strip()
+    if api_key:
+        fields["api_key"] = api_key
+    return fields
+
+
+def _scrub_secret(text: Any, secret: str | None) -> Any:
+    if not secret or not isinstance(text, str):
+        return text
+    cleaned = text
+    for variant in (secret, urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret)):
+        if variant:
+            cleaned = cleaned.replace(variant, "[REDACTED]")
+    return cleaned
 
 
 def _query_ncbi_database(
@@ -203,22 +284,23 @@ def _query_ncbi_database(
     result_formatter=None,
     max_results: int = 3,
 ) -> dict[str, Any]:
-    """Core function to query NCBI databases using Claude for query interpretation and NCBI eutils.
+    """Core function to query NCBI databases using NCBI E-utilities over POST."""
+    identity = _ncbi_identity_fields()
+    api_key = identity.get("api_key")
 
-    Parameters
-    ----------
-    database (str): NCBI database to query (e.g., "clinvar", "gds", "geoprofiles")
-    result_formatter (callable): Function to format results from the database
-    api_key (str): Anthropic API key. If None, will look for ANTHROPIC_API_KEY environment variable
-    model (str): Anthropic model to use
-    max_results (int): Maximum number of results to return
-    verbose (bool): Whether to return verbose results
+    def _post_eutils(endpoint: str, payload: dict[str, Any], description: str) -> dict[str, Any]:
+        resp = _query_rest_api(
+            endpoint=endpoint,
+            method="POST",
+            data={**payload, **identity},
+            description=description,
+        )
+        if not resp.get("success") and api_key:
+            for field in ("error", "response_url_error", "response_text"):
+                if field in resp:
+                    resp[field] = _scrub_secret(resp[field], api_key)
+        return resp
 
-    Returns
-    -------
-    dict: Dictionary containing both the structured query and the results
-
-    """
     # Query NCBI API using the structured search term
     esearch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
     esearch_params = {
@@ -230,12 +312,7 @@ def _query_ncbi_database(
     }
 
     # Get IDs of matching entries
-    search_response = _query_rest_api(
-        endpoint=esearch_url,
-        method="GET",
-        params=esearch_params,
-        description="NCBI ESearch API query",
-    )
+    search_response = _post_eutils(esearch_url, esearch_params, "NCBI ESearch API query")
 
     if not search_response["success"]:
         return search_response
@@ -243,7 +320,18 @@ def _query_ncbi_database(
     search_data = search_response["result"]
 
     # If we have results, fetch the details
-    if "esearchresult" in search_data and int(search_data["esearchresult"]["count"]) > 0:
+    esearch_block = search_data.get("esearchresult") if isinstance(search_data, dict) else None
+    if isinstance(esearch_block, dict) and esearch_block.get("ERROR"):
+        return {
+            "success": False,
+            "error": f"NCBI ESearch error: {_scrub_secret(str(esearch_block['ERROR']), api_key)}",
+            "query_info": search_response.get("query_info", {}),
+        }
+    try:
+        hit_count = int(esearch_block.get("count", 0)) if isinstance(esearch_block, dict) else 0
+    except (TypeError, ValueError):
+        hit_count = 0
+    if isinstance(esearch_block, dict) and hit_count > 0:
         # Extract WebEnv and query_key from the search results
         webenv = search_data["esearchresult"].get("webenv", "")
         query_key = search_data["esearchresult"].get("querykey", "")
@@ -260,12 +348,7 @@ def _query_ncbi_database(
                 "retmax": max_results,
             }
 
-            details_response = _query_rest_api(
-                endpoint=esummary_url,
-                method="GET",
-                params=esummary_params,
-                description="NCBI ESummary API query",
-            )
+            details_response = _post_eutils(esummary_url, esummary_params, "NCBI ESummary API query")
 
             if not details_response["success"]:
                 return details_response
@@ -284,12 +367,7 @@ def _query_ncbi_database(
                 "retmode": "json",
             }
 
-            details_response = _query_rest_api(
-                endpoint=esummary_url,
-                method="GET",
-                params=esummary_params,
-                description="NCBI ESummary API query",
-            )
+            details_response = _post_eutils(esummary_url, esummary_params, "NCBI ESummary API query")
 
             if not details_response["success"]:
                 return details_response
@@ -602,7 +680,7 @@ def query_alphafold(
 
     try:
         # Make the API request
-        response = requests.get(url)
+        response = requests.get(url, timeout=_REST_DEFAULT_TIMEOUT)
         response.raise_for_status()
 
         # Parse the response as JSON
@@ -625,7 +703,7 @@ def query_alphafold(
             download_url = f"https://alphafold.ebi.ac.uk/files/{filename}"
 
             # Download the file
-            download_response = requests.get(download_url)
+            download_response = requests.get(download_url, timeout=_REST_DEFAULT_TIMEOUT)
             if download_response.status_code == 200:
                 with open(file_path, "wb") as f:
                     f.write(download_response.content)
@@ -962,7 +1040,7 @@ def query_pdb_identifiers(identifiers, return_type="entry", download=False, attr
                     data_url = f"https://data.rcsb.org/rest/v1/core/chem_comp/{identifier}"
 
                 # Fetch data
-                data_response = requests.get(data_url)
+                data_response = requests.get(data_url, timeout=_REST_DEFAULT_TIMEOUT)
                 data_response.raise_for_status()
                 entity_data = data_response.json()
 
@@ -1001,7 +1079,7 @@ def query_pdb_identifiers(identifiers, return_type="entry", download=False, attr
                 try:
                     # Download PDB file
                     pdb_url = f"https://files.rcsb.org/download/{pdb_id}.pdb"
-                    pdb_response = requests.get(pdb_url)
+                    pdb_response = requests.get(pdb_url, timeout=_REST_DEFAULT_TIMEOUT)
 
                     if pdb_response.status_code == 200:
                         # Create data directory if it doesn't exist
@@ -1221,7 +1299,7 @@ def query_stringdb(
         if download_image:
             # For images, we need to handle the download manually
             try:
-                response = requests.get(endpoint, stream=True)
+                response = requests.get(endpoint, stream=True, timeout=_REST_DEFAULT_TIMEOUT)
                 response.raise_for_status()
 
                 # Create output directory if needed
@@ -1381,9 +1459,14 @@ def query_iucn(
     # Execute the IUCN API request using the helper function
     api_result = _query_rest_api(endpoint=endpoint, method="GET", params=params, description=description)
 
-    # For security, remove token from the results
-    if "query_info" in api_result and "endpoint" in api_result["query_info"]:
-        api_result["query_info"]["endpoint"] = api_result["query_info"]["endpoint"].replace(token, "TOKEN_HIDDEN")
+    # For security, remove token from the results and any error details
+    if isinstance(api_result.get("query_info"), dict):
+        for qfield in ("endpoint", "description"):
+            if qfield in api_result["query_info"]:
+                api_result["query_info"][qfield] = _scrub_secret(api_result["query_info"][qfield], token)
+    for field in ("error", "response_url_error", "response_text"):
+        if field in api_result:
+            api_result[field] = _scrub_secret(api_result[field], token)
 
     if not verbose and "success" in api_result and api_result["success"] and "result" in api_result:
         return _format_query_results(api_result["result"])
@@ -1421,10 +1504,10 @@ def query_paleobiology(
     if prompt is None and endpoint is None:
         return {"error": "Either a prompt or an endpoint must be provided"}
 
-    # If using prompt, parse with Claude
+    # If using prompt, parse with LLM
     if prompt:
         # Load PBDB schema
-        schema_path = os.path.join(os.path.dirname(__file__), "schema_db", "pbdb.pkl")
+        schema_path = os.path.join(os.path.dirname(__file__), "schema_db", "paleobiology.pkl")
         with open(schema_path, "rb") as f:
             pbdb_schema = pickle.load(f)
 
@@ -1486,7 +1569,7 @@ def query_paleobiology(
     if is_image:
         # For image queries, we need special handling
         try:
-            response = requests.get(endpoint)
+            response = requests.get(endpoint, timeout=_REST_DEFAULT_TIMEOUT)
             response.raise_for_status()
 
             # Return image metadata without the binary data
@@ -2863,6 +2946,9 @@ def blast_sequence(sequence: str, database: str, program: str) -> dict[str, str 
         dict: A dictionary containing the title, e-value, identity percentage, and coverage percentage of the best alignment
 
     """
+    from Bio.Blast import NCBIWWW, NCBIXML
+    from Bio.Seq import Seq
+
     max_attempts = 1  # One initial attempt plus one retry
     attempts = 0
     max_runtime = 600  # 10 minutes in seconds
@@ -3100,7 +3186,7 @@ def query_reactome(
         if pathway_id and output_dir:
             diagram_url = f"{content_base_url}/data/pathway/{pathway_id}/diagram"
             try:
-                diagram_response = requests.get(diagram_url)
+                diagram_response = requests.get(diagram_url, timeout=_REST_DEFAULT_TIMEOUT)
                 diagram_response.raise_for_status()
 
                 # Save diagram file
@@ -3439,7 +3525,7 @@ def region_to_ccre_screen(coord_chrom: str, coord_start: int, coord_end: int, as
         steps.append(str(data))
 
         # Make the request
-        response = requests.post(url, json=data)
+        response = requests.post(url, json=data, timeout=_REST_DEFAULT_TIMEOUT)
 
         # Check if the response is successful
         if not response.ok:
@@ -3538,7 +3624,11 @@ def get_genes_near_ccre(accession: str, assembly: str, chromosome: str, k: int =
     data = {"accession": accession, "assembly": assembly, "coord_chrom": chromosome}
 
     steps_log += "Sending POST request to API with given data.\n"
-    response = requests.post(url, json=data)
+    try:
+        response = requests.post(url, json=data, timeout=_REST_DEFAULT_TIMEOUT)
+    except requests.RequestException as exc:
+        steps_log += f"API request failed: {exc}\n"
+        return steps_log
 
     if not response.ok:
         steps_log += f"API request failed with response: {response.text}\n"

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 from pathlib import Path
 
@@ -7,7 +9,6 @@ import numpy as np
 import pandas as pd
 import requests
 import scanpy as sc
-import torch
 from tqdm import tqdm
 
 from biomni.llm import get_llm
@@ -341,10 +342,16 @@ def generate_gene_embeddings_with_ESM_models(
     steps.append(f"Loading ESM model: {model_name}")
     # model loading take a while, once loaded for smaller models generation is relatively fast
     # running bilion model ESM models require FSDP or GPUs with 80 GB of memory
-    # Imported here rather than at module scope: esm is absent from the
-    # shipped environment, and a top-level import made every tool in this
+    # Imported here rather than at module scope: esm and torch are absent from the
+    # shipped CPU environment, and a top-level import made every tool in this
     # module unimportable - the agent is offered them all and gets
-    # ModuleNotFoundError for ones that never needed esm.
+    # ModuleNotFoundError for ones that never needed esm or torch.
+    try:
+        import torch
+    except ImportError as exc:
+        raise ImportError(
+            "torch is required for generate_gene_embeddings_with_ESM_models. Install PyTorch to use this tool."
+        ) from exc
     import esm
 
     model, alphabet = esm.pretrained.load_model_and_alphabet(model_name)
@@ -475,6 +482,7 @@ def annotate_celltype_scRNA(
     cluster="leiden",
     llm=None,
     composition=None,
+    max_attempts: int = 3,
 ):
     """Annotate cell types based on gene markers and transferred labels using LLM.
     After leiden clustering, annotate clusters using differentially expressed genes
@@ -558,32 +566,59 @@ No numbers before name or spaces before number.
     annotation_reasons = []
 
     print(f"Annotate each cluster of {cluster}")
+    attempts_limit = max(1, int(max_attempts))
     for _idx in range(len(adata.obs[cluster].unique())):
         cluster_info = _cluster_info(str(_idx), markers[_idx], composition)
+        last_parsed: tuple[str, str] | None = None
+        matched = False
+        response = ""
 
-        while True:
+        for _attempt in range(attempts_limit):
             response = chain.invoke({"cluster_info": cluster_info})
 
-            # Handle different response types
+            # Handle different response types (including list-typed AIMessage content blocks)
             if hasattr(response, "content"):  # For AIMessage
                 response = response.content
             elif isinstance(response, dict) and "text" in response:
                 response = response["text"]
-            elif isinstance(response, str):
-                response = response
-            else:
+
+            if isinstance(response, list):
+                text_parts = []
+                for block in response:
+                    if isinstance(block, str):
+                        text_parts.append(block)
+                    elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                        text_parts.append(block["text"])
+                response = "\n".join(text_parts)
+            elif not isinstance(response, str):
                 response = str(response)
 
             try:
                 predicted_celltype, confidence, reason = [x.strip() for x in response.split(";", 2)]
-                if predicted_celltype in czi_celltype_set or predicted_celltype.lower() in czi_celltype_set:
+                if predicted_celltype:
+                    last_parsed = (predicted_celltype, reason)
+                if predicted_celltype and (
+                    predicted_celltype in czi_celltype_set or predicted_celltype.lower() in czi_celltype_set
+                ):
                     cluster_annotations[str(_idx)] = predicted_celltype
                     annotation_reasons.append((predicted_celltype, reason))
+                    matched = True
                     break
                 else:
                     cluster_info += "\nAssigned cell type name must be in cell ontology!"
             except ValueError:
                 cluster_info += "\nPlease follow the format: name; score; reason"
+
+        if not matched:
+            fallback_type, fallback_reason = (
+                last_parsed if last_parsed is not None else ("unknown", response.strip() or "Unparseable LLM output")
+            )
+            cluster_annotations[str(_idx)] = fallback_type
+            annotation_reasons.append((fallback_type, fallback_reason))
+            steps.append(
+                f"Warning: Cluster {_idx} did not match cell ontology after {attempts_limit} attempt(s); "
+                f"using fallback label '{fallback_type}'."
+            )
         print(f"Cluster {_idx}: {response}")
 
     # create reason dictionary
@@ -2337,10 +2372,18 @@ def generate_embeddings_with_state(
 
     steps.append("Generating embeddings...")
 
-    if torch.cuda.is_available():
-        device_name = torch.cuda.get_device_name(0)
-        gpu_memory = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        current_device = torch.cuda.current_device()
+    try:
+        import torch as _torch
+
+        has_cuda = bool(_torch.cuda.is_available())
+    except ImportError:
+        _torch = None
+        has_cuda = False
+
+    if has_cuda and _torch is not None:
+        device_name = _torch.cuda.get_device_name(0)
+        gpu_memory = _torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        current_device = _torch.cuda.current_device()
         steps.append(f"✓ GPU detected: {device_name}")
         steps.append(f"✓ GPU memory: {gpu_memory:.1f} GB")
         steps.append(f"✓ Current CUDA device: {current_device}")
@@ -2354,10 +2397,10 @@ def generate_embeddings_with_state(
     cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "Not set")
     steps.append(f"CUDA_VISIBLE_DEVICES: {cuda_visible}")
 
-    steps.append(f"PyTorch CUDA available: {torch.cuda.is_available()}")
-    if torch.cuda.is_available():
-        steps.append(f"PyTorch CUDA device count: {torch.cuda.device_count()}")
-        steps.append(f"PyTorch current device: {torch.cuda.current_device()}")
+    steps.append(f"PyTorch CUDA available: {has_cuda}")
+    if has_cuda and _torch is not None:
+        steps.append(f"PyTorch CUDA device count: {_torch.cuda.device_count()}")
+        steps.append(f"PyTorch current device: {_torch.cuda.current_device()}")
 
     steps.append("embedding data can take a while...")
     max_retries = 3
