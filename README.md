@@ -23,13 +23,13 @@ The underlying **Biomni** platform is a general-purpose biomedical AI agent that
 
 **Our commitment.** Biomni-AD will remain fully open source for anyone's adoption and use, and we are working to deploy it on the **Alzheimer's Disease Data Initiative (ADDI)** platform so it can serve as many AD researchers as possible and accelerate progress against Alzheimer's disease and related dementias.
 
-## Branch Guide
+## Branch & Release Guide
 
-| Branch | Purpose |
-|--------|---------|
-| [`feat/adworkbench`](https://github.com/Kaimen-Inc/Biomni-AD/tree/feat/adworkbench) | **Recommended install branch** - Extends `biomni-ad` with AD Workbench dataset integration and containerization. Install with `pip install git+https://github.com/Kaimen-Inc/Biomni-AD.git@feat/adworkbench`. |
-| [`biomni-ad`](https://github.com/Kaimen-Inc/Biomni-AD/tree/biomni-ad) | **Primary stable branch** - Biomni-AD specialization without AD Workbench-specific deployment features. |
-| `main` | Upstream [Stanford SNAP Biomni](https://github.com/snap-stanford/Biomni). Periodically merged into `biomni-ad` to track upstream. Read-only from this fork. |
+| Branch / Tag | Purpose |
+|--------------|---------|
+| [`v1.0.0` (Releases)](https://github.com/Kaimen-Inc/Biomni-AD/releases) | **Recommended reproducible release** - Versioned releases with matching GHCR images (`:1.0.0`, `:sha-<commit>`). Install with `pip install git+https://github.com/Kaimen-Inc/Biomni-AD.git@v1.0.0`. |
+| [`biomni-ad`](https://github.com/Kaimen-Inc/Biomni-AD/tree/biomni-ad) | **Default trunk branch** - Active Biomni-AD development including AD Workbench / GRIP integration and containerization. |
+| `main` | Upstream [Stanford SNAP Biomni](https://github.com/snap-stanford/Biomni) mirror, kept clean to track upstream updates. |
 
 ## Documentation Index
 
@@ -70,7 +70,7 @@ Two install paths - pick the one that fits your needs.
 **Full conda env** (recommended if you want all 22 bioinformatics tool modules and R support - what `Step 2` set up):
 
 ```bash
-pip install git+https://github.com/Kaimen-Inc/Biomni-AD.git@feat/adworkbench
+pip install git+https://github.com/Kaimen-Inc/Biomni-AD.git@v1.0.0
 ```
 
 **Lightweight pip-only** (agent core + LangChain stack, no conda required - good for notebooks, CI, or container images):

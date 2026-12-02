@@ -144,10 +144,26 @@ We welcome all bug fixes and enhancements to the existing codebase!
 ## Submission Process
 
 1. **Fork** the repository
-2. **Create a feature branch** from `main`
+2. **Create a feature branch** from `biomni-ad` (the default trunk branch; `main` is reserved as a read-only mirror of upstream `snap-stanford/Biomni`)
 3. **Make your changes** following the guidelines above
 4. **Test thoroughly** in your local environment
-5. **Submit a pull request** with a clear description
+5. **Submit a pull request** targeting `biomni-ad` with a clear description
+
+## Versioning and Releases
+
+Biomni-AD follows Semantic Versioning 2.0.0 (`MAJOR.MINOR.PATCH`).
+`biomni/version.py` (`__version__`) is the single source of truth read by `pyproject.toml`, Sphinx (`docs/source/conf.py`), and the `/healthz` and `/readyz` probes.
+
+- Increment `PATCH` (`1.0.x`) for backwards-compatible bug fixes, tool hygiene, and dependency patches.
+- Increment `MINOR` (`1.x.0`) for backwards-compatible new tools, model routes, or optional settings.
+- Increment `MAJOR` (`x.0.0`) for breaking changes to GRIP headers, `GET /status` schema, environment contracts, or public Python APIs.
+
+To cut a release:
+
+1. Merge a pull request into `biomni-ad` that updates `__version__` in `biomni/version.py` and passes CI.
+2. Verify locally with `python -m biomni.version --verify-tag vX.Y.Z`.
+3. Create and push an annotated tag on that merged `biomni-ad` commit (`git tag -a vX.Y.Z -m "Biomni-AD vX.Y.Z" && git push origin vX.Y.Z`).
+4. GitHub Actions automatically verifies tag-to-version parity and trunk ancestry, runs the test suite, publishes `ghcr.io/kaimen-inc/biomni-ad:X.Y.Z`, `:X.Y`, and `:sha-<commit>`, and creates the GitHub Release with wheel, sdist, checksums, and categorized PR release notes.
 
 ## Review Process
 

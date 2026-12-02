@@ -577,7 +577,7 @@ graph LR
 | **Edge / TLS / WAF** | Azure Front Door + WAF policy | Public ingress, OWASP rule set, DDoS Standard |
 | **Identity** | Authentication gateway (GRIP) | **[Implemented]** The gateway validates access and forwards the caller as HTTP headers; `biomni/identity.py` reads them and keys per-user preferences and run records off the asserted subject. GRIP sends two composite headers, each a comma-separated `key=value` list - `Ai-App-User-Context` (`sub`, `email`, `given_name`, `family_name`) and `Ai-App-Workspace-Context` (`uuid`) - and `sub` is the stable subject everything is keyed by. Single-value headers from other gateways (oauth2-proxy, Envoy/ext_authz) are read for a request that carries neither context header, so a non-GRIP deployment keeps working; next to GRIP's they are ignored, since a gateway strips only its own headers from what clients send and a client could otherwise fill in a field GRIP left out. A context header that valid CSV cannot produce - an unterminated quote, or `sub`, `email`, `iss` or `uuid` given twice - is ignored whole, and on the websocket the raw ASGI header list is read rather than the `HTTP_*` environ keys, which fold a client's `Ai_App_User_Context` into the gateway's header. Header names are configurable via `BIOMNI_AUTH_*_HEADER`, and the headers are ignored unless `BIOMNI_TRUST_AUTH_HEADERS` is set - it fails closed so an unprotected deployment cannot be impersonated. The app never authenticates anyone itself, so the gateway **must** strip client-supplied copies of these headers. The same identity is registered as Chainlit's `header_auth_callback`, so preferences, run records and chat threads all key off one string, and each chat session takes its identity from that login (`resolve_session_identity`) rather than re-deriving it. A login cookie naming a different user than the gateway's headers - someone else signing in on the same browser - or one that cannot say whom it was issued for, such as a cookie from an earlier release, is refused on every HTTP endpoint (`get_current_user` is overridden), and the page signs in afresh as the gateway's user; a websocket that gets through regardless is refused a session, a reopened conversation's transcript and its live run. The context headers are only ever parsed: a single-value override pointed at one of them has no effect and is logged as such at startup, and names sent as UTF-8 are repaired from the latin-1 decoding HTTP servers apply. With no gateway in front, identity falls back to a per-session anonymous key and nothing persists across sessions - unless `BIOMNI_ALLOW_ANONYMOUS_PERSISTENCE` declares the deployment single-user, which makes every session one shared local user. |
 | **App runtime** | **Azure Container Apps** (preferred) or AKS | Runs the existing `Dockerfile` (micromamba + `chainlit run`) unmodified; per-revision rollouts |
-| **Image registry** | Azure Container Registry (mirror of GHCR) | **[Implemented]** `.github/workflows/docker.yml` builds the `Dockerfile` on every PR and publishes to GHCR (`ghcr.io/kaimen-inc/biomni-ad`) on push to `main` / `feat/adworkbench` / tags. Tags: `:sha-<short sha>`, `:<branch>`, plus semver aliases for git tags. For ACR-based deployments, mirror from GHCR rather than rebuilding. |
+| **Image registry** | Azure Container Registry (mirror of GHCR) | **[Implemented]** `.github/workflows/docker.yml` builds the `Dockerfile` on every PR and publishes to GHCR (`ghcr.io/kaimen-inc/biomni-ad`) on push to `main` / `biomni-ad` / `v*` tags. Tags: `:sha-<short sha>`, `:<branch>`, `:latest`, plus semver aliases (`:1.0.0`, `:1.0`) for git tags. For ACR-based deployments, mirror from GHCR rather than rebuilding. |
 | **Secrets** | Azure Key Vault + Container Apps secret refs | `BIOMNI_LLM_PROXY_API_KEY` on GRIP, otherwise `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_*` keys; DB password - never baked into the image |
 | **Shared data lake** | Azure Files (Premium, SMB) at `BIOMNI_DATA_LAKE_PATH` | The Biomni data lake plus the `biomniAD` subtree, about 16.5 GB in all. **[Implemented]** each dataset is downloaded the first time a question needs it, so the location must be writable; `deploy/k8s/biomni-ad.yaml` puts it on the state volume. **[Target]** a share filled once and mounted by every replica. |
 | **Per-user scratch** | Azure Files (per-user share) at `/app/user-data` | User uploads + downloaded AD catalog files (`biomniAD/<dataset_id>/`) |
@@ -640,16 +640,17 @@ The Alzheimer's Disease Data Initiative workbench provides a hosted Azure-based 
 ### 8. CI/CD & Release
 
 ```
-git push (main / biomni-ad / feat/adworkbench)
+git push (biomni-ad / main / v* tag)
         │
         ▼
 GitHub Actions
   ├─ ruff / mypy (advisory) / compile check
   ├─ pytest: Python 3.11 + 3.12 without extras, and 3.11 with the chainlit extra
-  ├─ docker build  →  ACR push  (tag = git SHA + branch)
+  ├─ docker build  →  GHCR push (tags = :sha-<short>, :biomni-ad, :latest, or :X.Y.Z on v* tag)
+  ├─ release.yml   →  GitHub Release + wheel/sdist + SHA256SUMS (on v* tag)
   └─ deploy
-       ├─ dev    : auto on every main commit
-       ├─ stage  : auto on feat/adworkbench tag
+       ├─ dev    : auto on every biomni-ad commit
+       ├─ stage  : auto on v* release tag
        └─ prod   : manual approval, blue/green via traffic split 0% → 10% → 100%
 ```
 

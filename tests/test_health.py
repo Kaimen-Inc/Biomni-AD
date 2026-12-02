@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 from biomni import health
+from biomni.version import __version__
 
 # readiness_report() / build_info() are pure (os.getenv only) and run everywhere.
 # The route-registration tests need fastapi/starlette, which are OPTIONAL deps
@@ -39,6 +40,7 @@ _ENV_TO_CLEAR = (
     "GIT_SHA",
     "BIOMNI_GIT_REF",
     "GIT_REF",
+    "BIOMNI_VERSION",
     "BIOMNI_LLM_PROXY_URL",
     "BIOMNI_LLM_PROXY_SCHEMA",
     "BIOMNI_LLM_PROXY_API_KEY",
@@ -57,14 +59,20 @@ def _clean_env(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_build_info_empty_without_env():
-    assert health.build_info() == {}
+def test_build_info_includes_version_without_git_env():
+    assert health.build_info() == {"version": __version__}
 
 
-def test_build_info_reads_git_env(monkeypatch):
+def test_build_info_reads_git_and_version_env(monkeypatch):
     monkeypatch.setenv("BIOMNI_GIT_SHA", "abc1234")
-    monkeypatch.setenv("BIOMNI_GIT_REF", "main")
-    assert health.build_info() == {"git_sha": "abc1234", "git_ref": "main"}
+    monkeypatch.setenv("BIOMNI_GIT_REF", "biomni-ad")
+    assert health.build_info() == {"version": __version__, "git_sha": "abc1234", "git_ref": "biomni-ad"}
+
+    monkeypatch.setenv("BIOMNI_VERSION", "1.2.3")
+    assert health.build_info() == {"version": "1.2.3", "git_sha": "abc1234", "git_ref": "biomni-ad"}
+
+    monkeypatch.setenv("BIOMNI_VERSION", "   ")
+    assert health.build_info() == {"version": __version__, "git_sha": "abc1234", "git_ref": "biomni-ad"}
 
 
 # ---------------------------------------------------------------------------
@@ -231,4 +239,4 @@ def test_healthz_includes_build_info(monkeypatch):
     monkeypatch.setenv("BIOMNI_GIT_SHA", "deadbeef")
     app = FastAPI()
     health.register_health_routes(app)
-    assert TestClient(app).get("/healthz").json()["build"] == {"git_sha": "deadbeef"}
+    assert TestClient(app).get("/healthz").json()["build"] == {"version": __version__, "git_sha": "deadbeef"}

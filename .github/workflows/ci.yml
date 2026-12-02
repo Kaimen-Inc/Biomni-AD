@@ -5,7 +5,9 @@ on:
   push:
     branches:
       - main
-      - feat/adworkbench
+      - biomni-ad
+    tags:
+      - "v*"
 
 # Nothing here writes to the repository or to a pull request.
 permissions:
@@ -39,6 +41,11 @@ jobs:
         run: ruff check .
       - name: ruff format --check
         run: ruff format --check .
+      - name: Verify release tag matches package version
+        if: github.ref_type == 'tag'
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: python biomni/version.py --verify-tag "$TAG_NAME"
 
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -146,6 +153,7 @@ jobs:
             biomni/status.py \
             biomni/tool/availability.py \
             biomni/tool/support_tools.py \
+            biomni/version.py \
             biomni/workspace_prefs.py \
             chainlit_ui/graph_stream.py \
             chainlit_ui/llm_failures.py \

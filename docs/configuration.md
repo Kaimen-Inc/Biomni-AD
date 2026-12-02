@@ -192,10 +192,10 @@ BIOMNI_RUN_HEARTBEAT_SECONDS=15              # Default: 15   (run-liveness heart
 BIOMNI_LOG_REDACT_EMAILS=false               # Default: false (opt-in scrub of e-mail-shaped PII in logs)
 # Stamped on every log line, to tell services, builds and environments apart
 OTEL_SERVICE_NAME=biomni-ad                  # Default: biomni (BIOMNI_SERVICE_NAME also read)
-BIOMNI_VERSION=1.2.3                         # Default: the installed package version
+BIOMNI_VERSION=1.0.0                         # Default: the installed package version; reported in logs and /healthz + /readyz
 BIOMNI_ENV=prod                              # Default: unset (DEPLOY_ENV, then ENVIRONMENT, also read)
 BIOMNI_GIT_SHA=abc1234                       # Default: set by the image build (GIT_SHA also read);
-BIOMNI_GIT_REF=feat/adworkbench              #          reported by /healthz and /readyz (GIT_REF also read)
+BIOMNI_GIT_REF=biomni-ad                     #          reported by /healthz and /readyz (GIT_REF also read)
 
 # Workspace scanning (bounds every directory walk; see biomni/fs_scan.py)
 BIOMNI_WORKSPACE_MAX_FILES=10000             # Default: 10000 (hard file cap per scan)

@@ -25,8 +25,9 @@ It follows the "AI Apps Onboarding V3" checklist: what Biomni-AD provides for ea
 `ghcr.io/kaimen-inc/biomni-ad:<tag>`, where `<tag>` is one of:
 
 - `sha-<commit>`, the commit's first seven hex digits: one per build, never moved.
-  Deploy this one.
-- `feat-adworkbench`: the latest build of the AD Workbench branch.
+  Deploy this one for strict digest-equivalent immutability.
+- `<version>` (for example `1.0.0` or `1.0`): published from SemVer release tags (`v1.0.0`).
+- `biomni-ad`: the latest build of the canonical `biomni-ad` trunk branch.
 - `latest`: the latest build of the default branch.
 
 The container runs as the non-root user `mambauser`, uid and gid 57439, and serves HTTP on port 8000.
