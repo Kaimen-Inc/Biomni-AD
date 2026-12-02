@@ -169,6 +169,8 @@ def test_extract_usage_from_langchain_usage_metadata() -> None:
 
 
 def test_extract_usage_anthropic_raw_shape() -> None:
+    # Raw Anthropic input_tokens excludes cached tokens (10 uncached + 7 read + 3 creation = 20 total),
+    # so extract_usage normalizes input_tokens to total input tokens matching LangChain >= 0.3 UsageMetadata.
     resp = _fake_response(
         response_metadata={
             "usage": {
@@ -180,7 +182,7 @@ def test_extract_usage_anthropic_raw_shape() -> None:
         }
     )
     usage = extract_usage(resp)
-    assert usage.input_tokens == 10
+    assert usage.input_tokens == 20
     assert usage.output_tokens == 5
     assert usage.cache_read_tokens == 7
     assert usage.cache_creation_tokens == 3
@@ -206,7 +208,8 @@ def test_usage_tracker_accumulates() -> None:
     tracker.record(
         _fake_response(
             usage_metadata={
-                "input_tokens": 0,
+                # LangChain >= 0.3 reports total input tokens (including cache_read).
+                "input_tokens": 40,
                 "output_tokens": 3,
                 "input_token_details": {"cache_read": 40},
             }
@@ -214,14 +217,14 @@ def test_usage_tracker_accumulates() -> None:
     )
 
     assert tracker.calls == 2
-    assert tracker.total.input_tokens == 10
+    assert tracker.total.input_tokens == 50
     assert tracker.total.output_tokens == 8
     assert tracker.total.cache_read_tokens == 40
 
     summary = tracker.summary()
     assert summary["calls"] == 2
-    assert summary["total_tokens"] == 18
-    # cache hit ratio: 40 cached / (10 input + 40 cached) = 0.8
+    assert summary["total_tokens"] == 58
+    # cache hit ratio: 40 cached / 50 total input = 0.8
     assert summary["cache_hit_ratio"] == pytest.approx(0.8)
 
 

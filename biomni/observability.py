@@ -556,13 +556,14 @@ def diff_usage_summary(before: Mapping[str, Any], after: Mapping[str, Any]) -> d
     """Per-run delta between two :meth:`LLMUsageTracker.summary` snapshots.
 
     Token/`calls` counts are subtracted; ``cache_hit_ratio`` is recomputed from
-    the delta (a straight subtraction of ratios would be meaningless).
+    the delta (``input_tokens`` is normalized to total input tokens including
+    cached tokens, matching LangChain >= 0.3 ``UsageMetadata``).
     """
     counters = ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens")
     delta: dict[str, Any] = {key: int(after.get(key, 0)) - int(before.get(key, 0)) for key in counters}
     cached = delta["cache_read_tokens"]
-    fresh = delta["input_tokens"]
-    delta["cache_hit_ratio"] = round(cached / (cached + fresh), 4) if (cached + fresh) > 0 else 0.0
+    total_in = max(delta["input_tokens"], cached)
+    delta["cache_hit_ratio"] = round(min(1.0, cached / total_in), 4) if total_in > 0 else 0.0
     return delta
 
 

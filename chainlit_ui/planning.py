@@ -25,8 +25,10 @@ import re
 from typing import TYPE_CHECKING
 
 import chainlit as cl
+from biomni.llm_resilience import prepare_messages_for_cache
+from biomni.message_utils import extract_message_text
 from biomni.observability import emit_event
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from chainlit_ui.llm_failures import describe_llm_failure, is_access_failure
 
@@ -143,6 +145,42 @@ def direct_answers_enabled() -> bool:
     return os.getenv("BIOMNI_ALWAYS_PLAN", "").strip().lower() not in {"1", "true", "yes", "on"}
 
 
+def _invoke_agent_llm(
+    agent: A1,
+    messages: list[BaseMessage],
+    *,
+    rolling_prefix: bool = True,
+    role: str | None = None,
+):
+    """Invoke ``agent`` through its cached/tracked LLM helper when available.
+
+    Lightweight test stubs that only attach ``agent.llm`` still work cleanly
+    and receive prompt-cache annotation + usage tracking when configured.
+    """
+    invoke_fn = getattr(agent, "_invoke_llm", None)
+    if callable(invoke_fn):
+        return invoke_fn(messages, cache_system=True, rolling_prefix=rolling_prefix, role=role)
+
+    source = getattr(agent, "_llm_source", None)
+    model = getattr(agent, "_llm_model_name", None)
+    caching = bool(getattr(agent, "_llm_prompt_caching", False))
+    prepared = prepare_messages_for_cache(
+        messages,
+        source,
+        model=model,
+        enabled=caching,
+        rolling_prefix=rolling_prefix,
+    )
+    response = agent.llm.invoke(prepared)
+    tracker = getattr(agent, "usage_tracker", None)
+    if tracker is not None and hasattr(tracker, "record"):
+        try:
+            tracker.record(response)
+        except Exception:
+            logger.debug("planning/triage usage tracking failed", exc_info=True)
+    return response
+
+
 async def quick_answer(agent: A1, prompt: str, history: list[dict] | None = None) -> str | None:
     """Answer a question that needs no analysis, or ``None`` to go on and plan.
 
@@ -154,7 +192,7 @@ async def quick_answer(agent: A1, prompt: str, history: list[dict] | None = None
     if not direct_answers_enabled():
         return None
 
-    messages = [SystemMessage(content=build_triage_system_prompt(agent))]
+    messages: list[BaseMessage] = [SystemMessage(content=build_triage_system_prompt(agent))]
     for turn in history or []:
         content = turn.get("content") or ""
         if not content:
@@ -168,13 +206,14 @@ async def quick_answer(agent: A1, prompt: str, history: list[dict] | None = None
         # to_thread, not a bare executor: it carries the caller's context into
         # the worker, and with it the session's identity, which a model call
         # through the platform's LLM proxy cannot be made without.
-        response = await asyncio.to_thread(agent.llm.invoke, messages)
+        response = await asyncio.to_thread(_invoke_agent_llm, agent, messages, rolling_prefix=True, role="fast")
     except Exception:
         logger.warning("Triage call failed; falling back to the planning path", exc_info=True)
         return None
 
-    text = response.content if hasattr(response, "content") else str(response)
-    if not isinstance(text, str):
+    raw_content = response.content if hasattr(response, "content") else response
+    text = extract_message_text(raw_content)
+    if not text:
         return None
     answer = parse_triage_response(text)
     emit_event("query_triage", direct=answer is not None)
@@ -292,8 +331,7 @@ def extract_planned_data_files(plan_text: str) -> list[str]:
             files.append(entry)
 
     # De-duplicate while preserving the planner's order.
-    seen: set[str] = set()
-    return [f for f in files if not (f in seen or seen.add(f))]
+    return list(dict.fromkeys(files))
 
 
 def _format_data_lake_listing(agent: A1, names: list[str]) -> str:
@@ -381,17 +419,21 @@ async def interactive_planning(
     a usage limit, no identity for the LLM proxy), which is raised to the caller.
     """
     base_prompt = build_planning_system_prompt(agent, agent_type, selected_data_lake)
-    modification_context = ""
+    system_message = SystemMessage(content=base_prompt)
+    planning_history: list[BaseMessage] = [HumanMessage(content=prompt)]
+    revisions: list[str] = []
+
+    def _prompt_with_revisions() -> str:
+        if revisions:
+            revision_lines = "\n".join(f"- {item}" for item in revisions)
+            return f"{prompt}\n\nUser revisions from plan approval:\n{revision_lines}"
+        return prompt
 
     while True:
-        full_system = base_prompt
-        if modification_context:
-            full_system += f"\n\nUser requested these revisions to the previous plan:\n{modification_context}"
-
-        planning_messages = [
-            SystemMessage(content=full_system),
-            HumanMessage(content=prompt),
-        ]
+        # Keep SystemMessage byte-identical across revision rounds so prompt
+        # caches hit on the planning instructions + data inventory, and pass
+        # prior drafts / user revisions as multi-turn conversation messages.
+        planning_messages: list[BaseMessage] = [system_message, *planning_history]
 
         # default_open: the plan is the thing the user is being asked to approve,
         # so it must be readable without first expanding a collapsed step.
@@ -401,14 +443,17 @@ async def interactive_planning(
                 # to_thread carries the caller's context into the worker: the
                 # session's identity (the LLM proxy bills the call to it) and
                 # the correlation ids its log lines need.
-                response = await asyncio.to_thread(agent.llm.invoke, planning_messages)
-                plan_text = response.content if hasattr(response, "content") else str(response)
+                response = await asyncio.to_thread(
+                    _invoke_agent_llm, agent, planning_messages, rolling_prefix=True, role="planning"
+                )
+                raw_content = response.content if hasattr(response, "content") else response
+                plan_text = extract_message_text(raw_content)
                 step.output = plan_text
             except Exception as exc:
                 if not is_access_failure(exc):
                     logger.warning("Plan generation failed; proceeding without approval gate", exc_info=True)
                     step.output = f"⚠️ Could not generate a plan: {describe_llm_failure(exc)} Proceeding without one."
-                    return prompt
+                    return _prompt_with_revisions()
                 # Out of reach for the whole run: "proceeding without a plan"
                 # would only fail again at the first step. Raised once the step
                 # has closed, since raising inside it replaces this text with
@@ -444,7 +489,7 @@ async def interactive_planning(
             return None
 
         if action_value == "approve":
-            return prompt
+            return _prompt_with_revisions()
 
         mod_res = await cl.AskUserMessage(
             content="Describe the changes you'd like in the plan:",
@@ -452,4 +497,14 @@ async def interactive_planning(
         ).send()
 
         if mod_res:
-            modification_context = mod_res.get("output", "")
+            modification_context = (mod_res.get("output") or "").strip()
+            if modification_context:
+                revisions.append(modification_context)
+                # Guard empty/whitespace-only plan_text so Anthropic never receives
+                # an empty assistant turn on the next revision round (HTTP 400).
+                planning_history.append(AIMessage(content=plan_text.strip() or "(No plan text generated.)"))
+                planning_history.append(
+                    HumanMessage(
+                        content=f"User requested these revisions to the previous plan:\n{modification_context}"
+                    )
+                )

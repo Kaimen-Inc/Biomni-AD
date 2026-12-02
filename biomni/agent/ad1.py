@@ -255,7 +255,7 @@ class AD1(A1):
 
         policy_block = self._build_local_data_priority_instruction()
         self.system_prompt = re.sub(
-            r"### AD1_LOCAL_DATA_POLICY_START.*?### AD1_LOCAL_DATA_POLICY_END\\n?",
+            r"### AD1_LOCAL_DATA_POLICY_START.*?### AD1_LOCAL_DATA_POLICY_END\n?",
             "",
             self.system_prompt,
             flags=re.DOTALL,
